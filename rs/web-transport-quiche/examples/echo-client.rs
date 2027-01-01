@@ -29,7 +29,7 @@ async fn main() -> anyhow::Result<()> {
     let mut settings = web_transport_quiche::Settings::default();
     settings.verify_peer = !args.tls_disable_verify;
 
-    tracing::info!("connecting to {}", args.url);
+    tracing::info!(host = ?args.url.host_str(), path = args.url.path(), "connecting");
     let session = client
         .with_settings(settings)
         .connect(args.url)
@@ -56,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
     let msg = recv.read_all(1024).await?;
     tracing::info!("recv: {}", String::from_utf8_lossy(&msg));
 
+    // Choose a reason before final drop, then let the driver finish teardown.
     session.close(42069, "bye");
     session.closed().await;
 

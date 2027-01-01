@@ -42,6 +42,9 @@ impl QuicRequest {
 
 impl H3Request {
     /// Accept a new H3 WebTransport session from a client.
+    ///
+    /// This has no deadline of its own: wrap it in a timeout so a stalled client cannot hold the
+    /// connection. Cancelling it drops `conn`, which closes it unless another clone exists.
     pub async fn accept(conn: Connection) -> Result<Self, ServerError> {
         // Perform the H3 handshake by sending/receiving SETTINGS frames.
         let settings = Settings::connect(&conn).await?;
@@ -63,7 +66,7 @@ impl H3Request {
 
     /// Accept the session with a default 200 OK response.
     pub async fn ok(self) -> Result<Session, ServerError> {
-        self.respond(ConnectResponse::OK).await
+        self.respond(ConnectResponse::default()).await
     }
 
     /// Reply to the session with the given response, usually 200 OK.
@@ -78,9 +81,11 @@ impl H3Request {
         Ok(Session::new_h3(self.conn, self.settings, connect))
     }
 
-    /// Reject the session with the given status code.
-    pub async fn reject(self, status: http::StatusCode) -> Result<(), ServerError> {
-        self.connect.reject(status).await?;
+    /// Reject the session with a status code or a response containing headers.
+    ///
+    /// Waits for delivery or peer termination; cancel to impose an application deadline.
+    pub async fn reject(self, response: impl Into<ConnectResponse>) -> Result<(), ServerError> {
+        self.connect.reject(response).await?;
         Ok(())
     }
 

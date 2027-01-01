@@ -1,7 +1,16 @@
-import { Credit } from "./credit.ts";
+import {
+	openWebSocketStream,
+	type WebSocketLike,
+	WebSocketStream,
+	type WebSocketStreamLike,
+} from "@moq/web-socket-stream";
+import { Credit, replenishWindow } from "./credit.ts";
+import { resetCode, SessionError, StreamError, streamCode } from "./error.ts";
 import type { TransportParams, WireFormat } from "./frame.ts";
 import * as Frame from "./frame.ts";
-import { DEFAULT_TRANSPORT_PARAMS, isQmux, MAX_FRAME_PAYLOAD } from "./frame.ts";
+import { DEFAULT_TRANSPORT_PARAMS, isQmux, usesRecords } from "./frame.ts";
+import { RecvStream } from "./recv.ts";
+import { DEFAULT_SEND_ORDER, SendScheduler, type SendSink, WritableStreamSink } from "./scheduler.ts";
 import * as Stream from "./stream.ts";
 import { VarInt } from "./varint.ts";
 
@@ -31,6 +40,13 @@ export interface Config {
 	maxIdleTimeout?: bigint;
 	/** Maximum QMux Record size in bytes (draft-01). */
 	maxRecordSize?: bigint;
+	/** Largest DATAGRAM *frame* (RFC 9221: type + length + payload) we advertise
+	 *  willingness to receive; 0 disables datagrams. This is a frame size, not a
+	 *  payload size — {@link Datagrams.maxDatagramSize} reports the usable payload
+	 *  (this value less framing overhead). Keep it at or below `maxRecordSize`.
+	 *  Datagrams are a record-framed-draft feature (qmux-01+); this is ignored on
+	 *  qmux-00. Defaults to a full record. */
+	maxDatagramFrameSize?: bigint;
 }
 
 const DEFAULT_CONFIG: Required<Config> = {
@@ -42,6 +58,8 @@ const DEFAULT_CONFIG: Required<Config> = {
 	maxStreamDataUni: 262_144n,
 	maxIdleTimeout: 30_000n,
 	maxRecordSize: Frame.DEFAULT_MAX_RECORD_SIZE,
+	// Fill a full record by default; the record layer bounds the size.
+	maxDatagramFrameSize: Frame.DEFAULT_MAX_RECORD_SIZE,
 };
 
 function configToTransportParams(config: Required<Config>): TransportParams {
@@ -53,28 +71,186 @@ function configToTransportParams(config: Required<Config>): TransportParams {
 		initialMaxStreamDataUni: config.maxStreamDataUni,
 		initialMaxStreamsBidi: config.maxStreamsBidi,
 		initialMaxStreamsUni: config.maxStreamsUni,
+		// Clamp to maxRecordSize so we never advertise a datagram larger than our
+		// record layer accepts.
+		maxDatagramFrameSize:
+			config.maxDatagramFrameSize < config.maxRecordSize ? config.maxDatagramFrameSize : config.maxRecordSize,
 		maxRecordSize: config.maxRecordSize,
+		// Version-gated in #startSession (only advertised on qmux-02).
+		resetStreamAt: false,
 	};
 }
 
-// TODO Implement this
+/** `WebTransportDatagramDuplexStream` (RFC 9221) backed by QMux DATAGRAM frames.
+ *
+ * Datagrams are unreliable: the inbound `readable` is a fixed-capacity queue that
+ * drops when a slow reader lets it fill, and an outbound payload larger than
+ * {@link maxDatagramSize} (or one sent before the peer advertised support) is
+ * silently discarded, matching the W3C WebTransport semantics.
+ */
 export class Datagrams implements WebTransportDatagramDuplexStream {
-	incomingHighWaterMark: number;
-	incomingMaxAge: number | null;
-	readonly maxDatagramSize: number;
-	outgoingHighWaterMark: number;
-	outgoingMaxAge: number | null;
-	readonly readable: ReadableStream;
-	readonly writable: WritableStream;
+	/** Initial receive queue capacity in datagrams, fixed at construction. */
+	incomingHighWaterMark = 1024;
+	/** Incoming age hint in milliseconds. QMux does not expire queued messages. */
+	incomingMaxAge: number | null = null;
+	/** Outgoing queue size hint. The scheduler manages its own send queue. */
+	outgoingHighWaterMark = 1024;
+	/** Outgoing age hint in milliseconds. QMux does not expire queued messages. */
+	outgoingMaxAge: number | null = null;
+
+	/** Incoming datagram payloads, in delivery order. */
+	readonly readable: ReadableStream<Uint8Array>;
+	/** Outgoing payloads. Unsupported or oversized datagrams are discarded. */
+	readonly writable: WritableStream<Uint8Array>;
+
+	#incoming!: ReadableStreamDefaultController<Uint8Array>;
+	// Resolved from the peer's transport parameters once the handshake completes;
+	// 0 until then (and forever if the peer doesn't accept datagrams).
+	#maxDatagramSize = 0;
+
+	/** Create a datagram queue with a best-effort send callback. */
+	constructor(private send: (data: Uint8Array) => void) {
+		// A bounded queue: `pull` is a no-op, so `desiredSize` reflects the
+		// backlog and #push drops once it's full rather than buffering unboundedly.
+		this.readable = new ReadableStream<Uint8Array>(
+			{
+				start: (controller) => {
+					this.#incoming = controller;
+				},
+			},
+			{ highWaterMark: this.incomingHighWaterMark },
+		);
+
+		this.writable = new WritableStream<Uint8Array>({
+			write: (chunk) => {
+				// Oversized or unsupported datagrams are discarded, not errored:
+				// the writable stays usable, matching unreliable-datagram semantics.
+				if (this.#maxDatagramSize > 0 && chunk.byteLength <= this.#maxDatagramSize) {
+					this.send(chunk);
+				}
+			},
+		});
+	}
+
+	/** Maximum outbound payload in bytes, or zero when datagrams are unavailable. */
+	get maxDatagramSize(): number {
+		return this.#maxDatagramSize;
+	}
+
+	/** Resolve the send-payload limit from the negotiated parameters. */
+	setMaxDatagramSize(size: number): void {
+		this.#maxDatagramSize = size;
+	}
+
+	/** Deliver an inbound datagram to the reader, dropping it if the queue is full. */
+	push(data: Uint8Array): void {
+		// `desiredSize` is null once the readable is closed/errored (e.g. a datagram
+		// arriving in a WS message the read loop delivers just after the session
+		// closed); enqueue would throw, so drop silently — matching Rust's try_send.
+		if (this.#incoming.desiredSize === null || this.#incoming.desiredSize <= 0) {
+			return; // reader is behind or gone — shed load
+		}
+		this.#incoming.enqueue(data);
+	}
+
+	/** Close the inbound readable when the session ends. */
+	close(err?: Error): void {
+		try {
+			if (err) this.#incoming.error(err);
+			else this.#incoming.close();
+		} catch {}
+	}
+}
+
+interface PendingIncomingStream<T> {
+	value: T;
+	onAccept: () => void;
+	onDrop: (err: Error) => void;
+}
+
+/** Application-facing incoming-stream acceptor with no implicit prefetch.
+ *
+ * A normal ReadableStream controller will happily queue past its high-water
+ * mark; `desiredSize` is only a backpressure signal. QMux cannot stop reading
+ * its underlying byte stream, so keep new streams in this explicit queue and
+ * transfer ownership only in response to an application read. The peer's
+ * MAX_STREAMS credit is replenished by `onAccept`, which bounds this pending
+ * queue to the stream count we advertised.
+ */
+class IncomingStreamQueue<T> {
+	readonly readable: ReadableStream<T>;
+
+	#controller!: ReadableStreamDefaultController<T>;
+	#pending: PendingIncomingStream<T>[] = [];
+	#pullResolve?: () => void;
+	#cancelled = false;
+	#closed = false;
 
 	constructor() {
-		this.incomingHighWaterMark = 1024;
-		this.incomingMaxAge = null;
-		this.maxDatagramSize = 1200;
-		this.outgoingHighWaterMark = 1024;
-		this.outgoingMaxAge = null;
-		this.readable = new ReadableStream<Uint8Array>({});
-		this.writable = new WritableStream<Uint8Array>({});
+		this.readable = new ReadableStream<T>(
+			{
+				start: (controller) => {
+					this.#controller = controller;
+				},
+				pull: () => {
+					if (this.#deliver()) return;
+					return new Promise<void>((resolve) => {
+						this.#pullResolve = resolve;
+					});
+				},
+				cancel: () => {
+					this.#cancelled = true;
+					this.#dropPending(new Error("incoming stream acceptor cancelled"));
+					this.#resolvePull();
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+	}
+
+	push(value: T, onAccept: () => void, onDrop: (err: Error) => void): boolean {
+		if (this.#cancelled || this.#closed) return false;
+		this.#pending.push({ value, onAccept, onDrop });
+		if (this.#pullResolve) {
+			this.#deliver();
+			this.#resolvePull();
+		}
+		return true;
+	}
+
+	close(err?: Error): void {
+		if (this.#closed || this.#cancelled) return;
+		this.#closed = true;
+		this.#dropPending(err ?? new Error("session closed"));
+		try {
+			if (err) this.#controller.error(err);
+			else this.#controller.close();
+		} catch {}
+		this.#resolvePull();
+	}
+
+	#deliver(): boolean {
+		const item = this.#pending.shift();
+		if (!item) return false;
+		try {
+			this.#controller.enqueue(item.value);
+			item.onAccept();
+		} catch {
+			item.onDrop(new Error("incoming stream acceptor cancelled"));
+		}
+		return true;
+	}
+
+	#dropPending(err: Error): void {
+		const pending = this.#pending;
+		this.#pending = [];
+		for (const item of pending) item.onDrop(err);
+	}
+
+	#resolvePull(): void {
+		const resolve = this.#pullResolve;
+		this.#pullResolve = undefined;
+		resolve?.();
 	}
 }
 
@@ -103,8 +279,8 @@ export interface SessionOptions extends WebTransportOptions {
 	 *  - `Version[]`: advertise one `{v}.{alpn}` per array entry in order.
 	 *    Lets the server pick across multiple QMux drafts.
 	 *  - `null`: advertise the ALPN under every QMux version this polyfill
-	 *    knows about (currently qmux-01, then qmux-00). Useful when the app
-	 *    doesn't care which draft and wants forward compatibility.
+	 *    knows about (currently qmux-02, qmux-01, then qmux-00). Useful when the
+	 *    app doesn't care which draft and wants forward compatibility.
 	 *
 	 * The legacy `webtransport.{alpn}` pair form was used briefly during the
 	 * web-transport-ws -> qmux transition; no production client depended on
@@ -112,31 +288,78 @@ export interface SessionOptions extends WebTransportOptions {
 	 */
 	versions?: Record<string, Version | Version[] | null>;
 
-	/** Also offer the bare version ALPNs `qmux-01`, `qmux-00`, and
-	 * `webtransport` (no application protocol attached). Use this when the
-	 * peer might only know a wire-format version and not the application
-	 * protocols you've configured — e.g. when talking to a relay that only
-	 * speaks the legacy `webtransport` wire format. Defaults to `false`,
-	 * which advertises only the configured prefixed pairs.
+	/** Require the peer to negotiate one of the app protocols in `protocols`.
+	 *
+	 * When `false` (the default), the bare version ALPNs (each supported QMux
+	 * draft and `webtransport`, with no application protocol attached) are
+	 * also offered, so a peer that only knows a wire-format version can still
+	 * connect. That covers a relay speaking the legacy `webtransport` format,
+	 * or one that negotiates the app protocol at a higher layer (e.g. moq's
+	 * SETUP message). Set to `true` to advertise only the configured prefixed
+	 * pairs, which makes the handshake fail unless the peer speaks one of your
+	 * app protocols.
 	 */
-	withoutProtocol?: boolean;
+	requireProtocol?: boolean;
 
 	/** QMux flow control configuration. Only used for the QMux wire formats. */
 	config?: Config;
+
+	/** Initial send-buffer high-water mark in bytes, used for write
+	 *  backpressure. Only takes effect when falling back to the
+	 *  `@moq/web-socket-stream` ponyfill (no native `WebSocketStream`); the
+	 *  native API sizes its own send buffer. Defaults to 64 KiB.
+	 *
+	 *  For best throughput *and* prioritization, set this to roughly the
+	 *  bandwidth-delay product (RTT × estimated throughput) and adjust it at
+	 *  runtime with {@link Session.setSendBufferSize}. */
+	sendBufferSize?: number;
 }
 
-/** Get the subprotocol prefix for a QMux wire-format version. */
-function versionPrefix(version: Version): string {
-	switch (version) {
-		case "qmux-01":
-			return "qmux-01.";
-		case "qmux-00":
-			return "qmux-00.";
-	}
+/** Options for accepting a QMux Session on an already-negotiated socket.
+ *
+ * The handshake is done by the time [[Session.accept]] is called, so the
+ * subprotocol options ([[SessionOptions.protocols]], `versions`,
+ * `requireProtocol`) don't apply — see [[selectSubprotocol]], which consumes
+ * them during the upgrade instead.
+ */
+export interface AcceptOptions extends Pick<SessionOptions, "config" | "sendBufferSize"> {
+	/** The negotiated `Sec-WebSocket-Protocol` value, for hosts that don't expose
+	 *  it on the socket.
+	 *
+	 *  [[Session.accept]] reads `socket.protocol` by default, which is where the
+	 *  wire-format version comes from. Set this when the socket reports an empty
+	 *  protocol despite one having been negotiated — otherwise the session falls
+	 *  back to the legacy `webtransport` wire format and the peer's QMux frames
+	 *  are misread. Pass the full wire value (e.g. `"qmux-02.moq-lite-04"`), not
+	 *  the bare app protocol. */
+	protocol?: string;
+}
+
+/** Options for [[Session.createBidirectionalStream]] and
+ *  [[Session.createUnidirectionalStream]]. */
+export interface SendStreamOptions extends WebTransportSendStreamOptions {
+	/** Whether to wait for the peer to grant stream-count credit.
+	 *
+	 *  When omitted or `true`, stream creation waits until the peer allows
+	 *  another stream. When `false`, creation rejects immediately with a
+	 *  `DOMException` named `QuotaExceededError` if no credit is available,
+	 *  matching the W3C WebTransport behavior. */
+	waitUntilAvailable?: boolean;
+}
+
+/** Default send-buffer high-water mark (bytes) for the WebSocketStream ponyfill. */
+const DEFAULT_SEND_BUFFER_SIZE = 64 * 1024;
+
+/** Present the caller's socket as a `WebSocketStreamLike`, whichever they passed.
+ *
+ * A `WebSocketStream` (native or ponyfill) already has the shape; a plain
+ * `WebSocket` gets wrapped, which takes ownership of its event handlers. */
+function toWebSocketStream(socket: WebSocketLike | WebSocketStreamLike, highWaterMark: number): WebSocketStreamLike {
+	return "opened" in socket ? socket : WebSocketStream.adopt(socket, { highWaterMark });
 }
 
 /** QMux versions recognized as prefixed ALPNs, newest first. */
-const QMUX_VERSIONS = ["qmux-01", "qmux-00"] as const satisfies readonly Version[];
+const QMUX_VERSIONS = ["qmux-02", "qmux-01", "qmux-00"] as const satisfies readonly Version[];
 
 /** Convert `http(s)://` to `ws(s)://`. Pass-through for `ws(s)://` URLs. */
 function toWebSocketUrl(url: string | URL): string {
@@ -157,28 +380,28 @@ function toWebSocketUrl(url: string | URL): string {
 	return `${scheme}//${u.host}${u.pathname}${u.search}`;
 }
 
-/** Bare version ALPNs appended when `withoutProtocol` is set. Newest first. */
-const BARE_ALPNS = ["qmux-01", "qmux-00", "webtransport"] as const;
+/** Bare version ALPNs appended unless `requireProtocol` is set. Newest first. */
+const BARE_ALPNS = ["qmux-02", "qmux-01", "qmux-00", "webtransport"] as const;
 
 /** Resolve a `protocols` + `versions` pair to the wire subprotocol list.
  *
  * Expansion rules per bare entry's `versions` value: single `Version`
  * emits one pair; an array emits one pair per element; `null` emits one
  * pair per [[QMUX_VERSIONS]] entry. Entries already in `{qmux-VV}.{alpn}`
- * pair form pass through. When `withoutProtocol` is true, the bare version
- * ALPNs (`qmux-01`, `qmux-00`, `webtransport`) are appended after the
- * prefixed pairs for peers that don't pin an app protocol.
+ * pair form pass through. Unless `requireProtocol` is true, the bare version
+ * ALPNs ([[BARE_ALPNS]]) are appended after the prefixed pairs so a peer
+ * that doesn't pin an app protocol can still negotiate a wire format.
  *
  * Throws if any bare entry has no matching `versions` mapping.
  */
-function resolveSubprotocols(
+export function resolveSubprotocols(
 	protocols: readonly string[],
 	versions: Readonly<Record<string, Version | Version[] | null>>,
-	withoutProtocol: boolean,
+	requireProtocol: boolean,
 ): string[] {
 	const out: string[] = [];
 	for (const entry of protocols) {
-		const known = QMUX_VERSIONS.find((v) => entry.startsWith(versionPrefix(v)));
+		const known = QMUX_VERSIONS.find((v) => entry.startsWith(`${v}.`));
 		if (known !== undefined) {
 			out.push(entry);
 			continue;
@@ -191,19 +414,64 @@ function resolveSubprotocols(
 		const value = versions[entry];
 		const expanded: readonly Version[] = value === null ? QMUX_VERSIONS : Array.isArray(value) ? value : [value];
 		for (const v of expanded) {
-			out.push(`${versionPrefix(v)}${entry}`);
+			out.push(`${v}.${entry}`);
 		}
 	}
-	if (withoutProtocol) {
+	if (!requireProtocol) {
 		out.push(...BARE_ALPNS);
 	}
 	return out;
 }
 
+/** Choose the `Sec-WebSocket-Protocol` value to accept from a client's offer.
+ *
+ * The server role performs the WebSocket handshake itself (`Deno.upgradeWebSocket`,
+ * `ws`, `Bun.serve`, ...), so it — not this library — picks the subprotocol. This
+ * is the server-side mirror of [[resolveSubprotocols]]: it expands the same
+ * `protocols` + `versions` pair into the wire forms this session supports, in
+ * preference order, and returns the first one the client offered. Pass the result
+ * to the host's upgrade call, then hand the accepted socket to [[Session.accept]],
+ * which derives the wire-format version from it.
+ *
+ * `offered` accepts the raw `Sec-WebSocket-Protocol` header (comma-separated) or
+ * an already-split list. Returns `undefined` when nothing matches, which the
+ * caller should turn into a failed upgrade rather than accepting the socket:
+ * completing the handshake with no subprotocol negotiates the legacy
+ * `webtransport` wire format, which is unlikely to be what the client wanted.
+ *
+ * Preference is ours, not the client's — the first entry in `protocols` that the
+ * client also offered wins, matching the Rust `qmux::ws::Server`.
+ *
+ * @example
+ * ```ts
+ * const protocol = selectSubprotocol(req.headers.get("sec-websocket-protocol"), {
+ *   protocols: ["moq-transport-17"],
+ *   versions: { "moq-transport-17": null },
+ * });
+ * if (!protocol) return new Response("no supported protocol", { status: 400 });
+ * const { socket, response } = Deno.upgradeWebSocket(req, { protocol });
+ * ```
+ */
+export function selectSubprotocol(
+	offered: string | readonly string[] | null | undefined,
+	options?: Pick<SessionOptions, "protocols" | "versions" | "requireProtocol">,
+): string | undefined {
+	const wanted = typeof offered === "string" ? offered.split(",") : (offered ?? []);
+	const client = new Set(wanted.map((p) => p.trim()).filter((p) => p !== ""));
+	if (client.size === 0) return undefined;
+
+	const ours = resolveSubprotocols(
+		options?.protocols ?? [],
+		options?.versions ?? {},
+		options?.requireProtocol ?? false,
+	);
+	return ours.find((p) => client.has(p));
+}
+
 /** Pick the QMux wire-format version from a negotiated subprotocol. */
 function detectVersion(negotiated: string): WireFormat {
 	for (const v of QMUX_VERSIONS) {
-		if (negotiated === v || negotiated.startsWith(versionPrefix(v))) {
+		if (negotiated === v || negotiated.startsWith(`${v}.`)) {
 			return v;
 		}
 	}
@@ -220,26 +488,121 @@ function detectVersion(negotiated: string): WireFormat {
 function parseProtocol(raw: string, version: WireFormat): string {
 	if (raw === "" || version === "webtransport") return "";
 	if (raw === version) return "";
-	const prefix = versionPrefix(version);
+	const prefix = `${version}.`;
 	return raw.startsWith(prefix) ? raw.slice(prefix.length) : "";
 }
 
 /** Per-stream flow control state. */
 interface StreamFlowState {
 	sendCredit: Credit;
+	/** Bytes that have actually reached the transport for this send half. */
+	sendOffset: bigint;
+	/** Bytes in this send half's frame queued in the scheduler, which reach the
+	 *  wire unless a reset drops the frame before the socket takes it. */
+	sendQueued: bigint;
 	recvMax: bigint;
 	recvOffset: bigint;
 	recvConsumed: bigint;
 }
 
+/** A local send half: its writable's controller, and the controller that
+ *  cancels its pending write once the stream is reset. */
+interface SendStream {
+	controller: WritableStreamDefaultController;
+	cancel: AbortController;
+}
+
+/** Compact open/terminal tracking for peer-initiated receive streams.
+ *
+ * Opening stream N implicitly opens every lower stream. `holes` distinguishes
+ * one of those not-yet-seen streams from an id whose receive half has already
+ * reached FIN or RESET_STREAM, so a late STREAM frame cannot resurrect it. */
+class RecvOpen {
+	#createdMax?: bigint;
+	#holes = new Set<bigint>();
+
+	isClosed(index: bigint): boolean {
+		return this.#createdMax !== undefined && index <= this.#createdMax && !this.#holes.has(index);
+	}
+
+	record(index: bigint) {
+		if (this.#createdMax !== undefined && index <= this.#createdMax) {
+			this.#holes.delete(index);
+			return;
+		}
+
+		for (let hole = (this.#createdMax ?? -1n) + 1n; hole < index; hole++) {
+			this.#holes.add(hole);
+		}
+		this.#createdMax = index;
+	}
+}
+
+/** Whether a session can deliver data unreliably, declared locally because TypeScript 7.0's DOM lib omits it. */
+export type ReliabilityMode = "pending" | "reliable-only" | "supports-unreliable";
+
+/** W3C `WebTransportDatagramStats`, declared locally because TypeScript 7.0's DOM lib omits it. */
+export interface DatagramStats {
+	/** Incoming datagrams discarded when the receive queue was full. */
+	droppedIncoming?: number;
+	/** Incoming datagrams discarded after exceeding their maximum age. */
+	expiredIncoming?: number;
+	/** Outgoing datagrams that expired before transmission. */
+	expiredOutgoing?: number;
+	/** Sent datagrams declared lost. */
+	lostOutgoing?: number;
+}
+
+/** W3C `WebTransportConnectionStats`, declared locally because TypeScript 7.0's DOM lib omits it. */
+export interface ConnectionStats {
+	/** Total bytes sent on the connection. */
+	bytesSent?: number;
+	/** Packets sent, including retransmissions. */
+	packetsSent?: number;
+	/** Bytes in packets declared lost. */
+	bytesLost?: number;
+	/** Packets declared lost. */
+	packetsLost?: number;
+	/** Total bytes received on the connection. */
+	bytesReceived?: number;
+	/** Packets received on the connection. */
+	packetsReceived?: number;
+	/** Milliseconds. */
+	smoothedRtt?: number;
+	/** Milliseconds. */
+	rttVariation?: number;
+	/** Milliseconds. */
+	minRtt?: number;
+	/** Datagram counters available for this connection. */
+	datagrams: DatagramStats;
+	/** Bits per second. */
+	estimatedSendRate?: number | null;
+	/** Whether the sender is using all available capacity. */
+	atSendCapacity?: boolean;
+}
+
+/** A WebTransport-compatible session multiplexed over a WebSocket. */
 export default class Session implements WebTransport {
-	#ws: WebSocket;
+	// The transport: a native `WebSocketStream` when the platform has one (real
+	// backpressure), otherwise the `@moq/web-socket-stream` ponyfill over a plain
+	// `WebSocket` (bufferedAmount-based backpressure). Either way, one API.
+	#wss?: WebSocketStreamLike;
+	#scheduler?: SendScheduler;
+	#sendBufferSize: number;
+	// The stream-id role: false dials (client), true accepts (server). Set by
+	// [[Session.accept]]; every id we mint and every id we allow the peer to mint
+	// keys off it.
 	#isServer = false;
+	// [[AcceptOptions.protocol]]: stands in for `socket.protocol` when the host
+	// doesn't expose the negotiated subprotocol.
+	#protocolOverride?: string;
 	#closed?: Error;
 	#closeReason?: Error;
+	#opened = false;
+	#failed = false;
 
-	#sendStreams = new Map<bigint, WritableStreamDefaultController>();
-	#recvStreams = new Map<bigint, ReadableStreamDefaultController<Uint8Array>>();
+	#sendStreams = new Map<bigint, SendStream>();
+	#recvStreams = new Map<bigint, RecvStream>();
 
 	#nextUniStreamId = 0n;
 	#nextBiStreamId = 0n;
@@ -249,27 +612,34 @@ export default class Session implements WebTransport {
 	// with the actual version derived from `ws.protocol`.
 	#version: WireFormat = "webtransport";
 
+	#protocol = "";
+
 	/** The negotiated application-level subprotocol, or empty string if none.
 	 *
 	 * The prefix is stripped; this returns only the application protocol name.
 	 */
-	#protocol = "";
 	get protocol(): string {
 		return this.#protocol;
 	}
 
+	/** Resolves when the session is ready to use or rejects if setup fails. */
 	readonly ready: Promise<void>;
 	#readyResolve: () => void;
+	#readyReject: (err: Error) => void;
+	/** Resolves with application close details or rejects on transport failure. */
 	readonly closed: Promise<WebTransportCloseInfo>;
 	#closedResolve: (info: WebTransportCloseInfo) => void;
+	#closedReject: (err: Error) => void;
 
+	/** Bidirectional streams opened by the peer. */
 	readonly incomingBidirectionalStreams: ReadableStream<WebTransportBidirectionalStream>;
-	#incomingBidirectionalStreams!: ReadableStreamDefaultController<WebTransportBidirectionalStream>;
+	#incomingBidirectionalQueue: IncomingStreamQueue<WebTransportBidirectionalStream>;
+	/** Receive-only streams opened by the peer. */
 	readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
-	#incomingUnidirectionalStreams!: ReadableStreamDefaultController<ReadableStream<Uint8Array>>;
+	#incomingUnidirectionalQueue: IncomingStreamQueue<ReadableStream<Uint8Array>>;
 
-	// TODO: Implement datagrams
-	readonly datagrams = new Datagrams();
+	/** Message queues for negotiated QMux datagrams over the reliable WebSocket. */
+	readonly datagrams = new Datagrams((data) => this.#sendDatagram(data));
 
 	// Flow control state
 	#config: Required<Config>;
@@ -290,6 +660,8 @@ export default class Session implements WebTransport {
 
 	// Per-stream flow control
 	#streamFlow = new Map<bigint, StreamFlowState>();
+	#recvOpenBi = new RecvOpen();
+	#recvOpenUni = new RecvOpen();
 
 	// Stream count tracking via Credit (for sending — peer's limits).
 	// Initialized to "unlimited" matching the default webtransport version;
@@ -304,10 +676,19 @@ export default class Session implements WebTransport {
 	// QMux01 idle-timeout tracking (engaged once we've received the peer's params).
 	#lastRecvAt = Date.now();
 	#lastSendAt = Date.now();
+	#lastProbeAt = this.#lastRecvAt;
+	// Deadline bookkeeping for #idleActivityAt: the newest receive observed, the
+	// send last allowed to restart the deadline, and whether a send may restart it.
+	#recvSeen = 0;
+	#sendResetAt = 0;
+	#sendCredit = true;
 	#nextPingSeq = 0;
+	// Highest sequence seen in a received QX_PING request (draft-02 requires them
+	// to strictly increase). Undefined until the first request arrives.
+	#lastPingRecv?: bigint;
 	#idleTimer?: ReturnType<typeof setInterval>;
 
-	/** Open a QMux session over WebSocket against `url`.
+	/** Open a QMux session as the **client**, dialing `url`.
 	 *
 	 * The polyfill constructs the underlying `WebSocket` itself. Pass the
 	 * application-level ALPNs in `options.protocols` plus a `versions`
@@ -318,8 +699,13 @@ export default class Session implements WebTransport {
 	 * Once the handshake completes, the QMux wire-format version is derived
 	 * from the negotiated `Sec-WebSocket-Protocol`. `.protocol` exposes the
 	 * application protocol with the QMux prefix stripped.
+	 *
+	 * Pass an already-connected `WebSocket` (or `WebSocketStream`) instead of a
+	 * URL to run the client role over a socket you opened yourself — the
+	 * subprotocol was chosen when you created it, so `options.protocols` and
+	 * `options.versions` are ignored. See [[Session.accept]] for the server role.
 	 */
-	constructor(url: string | URL, options?: SessionOptions) {
+	constructor(source: string | URL | WebSocketLike | WebSocketStreamLike, options?: SessionOptions) {
 		if (options?.requireUnreliable) {
 			throw new Error("not allowed to use WebSocket; requireUnreliable is true");
 		}
@@ -327,16 +713,17 @@ export default class Session implements WebTransport {
 			console.warn("serverCertificateHashes is not supported; trying anyway");
 		}
 
-		const subprotocols = resolveSubprotocols(
-			options?.protocols ?? [],
-			options?.versions ?? {},
-			options?.withoutProtocol ?? false,
-		);
-		this.#ws = new WebSocket(toWebSocketUrl(url), subprotocols);
+		const dial = typeof source === "string" || source instanceof URL;
+		// Resolve before any other setup so a bad protocols/versions pairing throws
+		// from the constructor rather than failing the handshake later.
+		const subprotocols = dial
+			? resolveSubprotocols(options?.protocols ?? [], options?.versions ?? {}, options?.requireProtocol ?? false)
+			: [];
 
 		// Merge user config with defaults
 		this.#config = { ...DEFAULT_CONFIG, ...options?.config };
 		this.#ourParams = configToTransportParams(this.#config);
+		this.#sendBufferSize = options?.sendBufferSize ?? DEFAULT_SEND_BUFFER_SIZE;
 
 		// Recv stream count limits are version-independent.
 		this.#recvBiCredit = new Credit(this.#config.maxStreamsBidi);
@@ -345,38 +732,151 @@ export default class Session implements WebTransport {
 		const ready = Promise.withResolvers<void>();
 		this.ready = ready.promise;
 		this.#readyResolve = ready.resolve;
+		this.#readyReject = ready.reject;
+		// Avoid an unhandled rejection if `ready` is rejected (early close) before
+		// the caller attaches a handler; real awaiters still observe the rejection.
+		this.ready.catch(() => {});
 
 		const closed = Promise.withResolvers<WebTransportCloseInfo>();
 		this.closed = closed.promise;
 		this.#closedResolve = closed.resolve;
+		this.#closedReject = closed.reject;
+		// Same guard as `ready`: an abnormal close rejects `closed`, and a consumer
+		// that only ever calls close() never attaches a handler. Real awaiters still
+		// observe the rejection.
+		this.closed.catch(() => {});
 
-		this.#ws.binaryType = "arraybuffer";
-		this.#ws.onopen = () => this.#handleOpen();
-		this.#ws.onmessage = (event) => this.#handleMessage(event);
-		this.#ws.onerror = (event) => this.#handleError(event);
-		this.#ws.onclose = (event) => this.#handleClose(event);
+		this.#incomingBidirectionalQueue = new IncomingStreamQueue<WebTransportBidirectionalStream>();
+		this.incomingBidirectionalStreams = this.#incomingBidirectionalQueue.readable;
 
-		this.incomingBidirectionalStreams = new ReadableStream<WebTransportBidirectionalStream>({
-			start: (controller) => {
-				this.#incomingBidirectionalStreams = controller;
+		this.#incomingUnidirectionalQueue = new IncomingStreamQueue<ReadableStream<Uint8Array>>();
+		this.incomingUnidirectionalStreams = this.#incomingUnidirectionalQueue.readable;
+
+		this.#attach(
+			dial
+				? // Open the transport via `WebSocketStream` — native when present (real
+					// backpressure), else the ponyfill over a plain `WebSocket`. One code
+					// path for both, so the path exercised in tests is the one Chromium
+					// runs natively.
+					openWebSocketStream(toWebSocketUrl(source as string | URL), {
+						protocols: subprotocols,
+						highWaterMark: this.#sendBufferSize,
+					})
+				: toWebSocketStream(source as WebSocketLike | WebSocketStreamLike, this.#sendBufferSize),
+		);
+	}
+
+	/** Open a QMux session as the **server**, over a socket you have already
+	 *  accepted from an HTTP upgrade.
+	 *
+	 * The host performs the WebSocket handshake (`Deno.upgradeWebSocket`, `ws`,
+	 * ...), so by the time you get here the subprotocol is already negotiated:
+	 * the wire-format version and `.protocol` are read off the socket rather than
+	 * advertised. Use [[selectSubprotocol]] to pick that value during the upgrade.
+	 *
+	 * The returned session is a `WebTransport`, identical to a client session
+	 * apart from the stream-id role — so it accepts peer-initiated streams and
+	 * opens server-initiated ones.
+	 *
+	 * @example
+	 * ```ts
+	 * const { socket, response } = Deno.upgradeWebSocket(req, { protocol });
+	 * const session = Session.accept(socket, { config });
+	 * await session.ready;
+	 * ```
+	 */
+	static accept(socket: WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session {
+		const session = new Session(socket, options);
+		// Applied after construction, which is safe because both transports settle
+		// `opened` asynchronously: #startSession, every stream id, and every inbound
+		// frame are interpreted strictly later than this.
+		session.#isServer = true;
+		session.#protocolOverride = options?.protocol;
+		return session;
+	}
+
+	/** Drive the session off an opened transport, whichever way we got it. */
+	#attach(wss: WebSocketStreamLike) {
+		this.#wss = wss;
+
+		wss.opened.then(
+			(conn) => {
+				// The session may have been closed before the socket finished opening.
+				if (this.#closed) return;
+				this.#startSession(this.#protocolOverride ?? conn.protocol, new WritableStreamSink(conn.writable));
+				void this.#readLoop(conn.readable.getReader());
 			},
-		});
-
-		this.incomingUnidirectionalStreams = new ReadableStream<ReadableStream<Uint8Array>>({
-			start: (controller) => {
-				this.#incomingUnidirectionalStreams = controller;
+			(err: unknown) => {
+				this.#closeReason ??= err instanceof Error ? err : new Error("WebSocketStream failed to open");
+				this.#abort(1006, "WebSocketStream error");
 			},
-		});
+		);
+		wss.closed.then(
+			(info) => {
+				// The socket went away without a CONNECTION_CLOSE. A peer close or a
+				// local close() would already have transitioned us (and #close is
+				// idempotent), so reaching here settled means the session dropped —
+				// even if the WebSocket itself closed with a "clean" status code.
+				this.#closeReason ??= new Error(`Connection closed: ${info.closeCode ?? 0} ${info.reason ?? ""}`);
+				this.#abort(info.closeCode ?? 1006, info.reason ?? "");
+			},
+			(err: unknown) => {
+				// Keep the socket failure itself — it becomes the SessionError's cause, and
+				// it's the only description of *why* the transport died.
+				this.#closeReason ??= err instanceof Error ? err : new Error("WebSocketStream closed");
+				this.#abort(1006, "WebSocketStream error");
+			},
+		);
+	}
 
-		if (!this.#incomingBidirectionalStreams || !this.#incomingUnidirectionalStreams) {
-			throw new Error("ReadableStream didn't call start");
+	async #readLoop(reader: ReadableStreamDefaultReader<Uint8Array | ArrayBuffer | string>) {
+		try {
+			while (true) {
+				const { value, done } = await reader.read();
+				if (done) break;
+				// QMux is binary-only; a text frame is a protocol error, not something
+				// to silently drop (which would desync the session).
+				if (typeof value === "string") {
+					this.#sendConnectionClose(1003, "text frames are not valid for QMux");
+					this.#abort(1003, "text frames are not valid for QMux");
+					return;
+				}
+				// `openWebSocketStream` normalizes the native API's ArrayBuffer chunks,
+				// but a transport handed straight to the constructor or [[accept]]
+				// hasn't been through it — and Chromium's WebSocketStream yields
+				// ArrayBuffer. Normalize here so every inbound path reaches the decoder
+				// as a Uint8Array.
+				this.#onData(value instanceof ArrayBuffer ? new Uint8Array(value) : value);
+			}
+		} catch (err) {
+			this.#closeReason ??= err instanceof Error ? err : new Error("WebSocketStream read error");
+			this.#abort(1006, "WebSocketStream read error");
 		}
 	}
 
-	#handleOpen() {
-		const version = detectVersion(this.#ws.protocol);
+	/** Derive the wire-format version, start the send scheduler, and (for QMux
+	 *  drafts) exchange transport parameters. Shared by both transports. */
+	#startSession(rawProtocol: string, sink: SendSink) {
+		const version = detectVersion(rawProtocol);
 		this.#version = version;
-		this.#protocol = parseProtocol(this.#ws.protocol, version);
+		this.#protocol = parseProtocol(rawProtocol, version);
+
+		// Datagrams rely on the record layer for framing, so don't advertise the
+		// parameter — or accept datagrams — on any non-record wire format. The recv
+		// path gates on #ourParams.maxDatagramFrameSize. RESET_STREAM_AT is only
+		// permitted on draft-02, so advertise `reset_stream_at` there and nowhere
+		// else; the recv path gates on #ourParams.resetStreamAt.
+		this.#ourParams = {
+			...this.#ourParams,
+			maxDatagramFrameSize: usesRecords(version) ? this.#ourParams.maxDatagramFrameSize : 0n,
+			resetStreamAt: version === "qmux-02",
+		};
+
+		this.#scheduler = new SendScheduler(sink, {
+			onActivity: () => {
+				this.#lastSendAt = Date.now();
+			},
+		});
 
 		// QMux drafts wait for the peer's TRANSPORT_PARAMETERS before sending,
 		// so reset the unlimited (webtransport-shaped) defaults to zero credits.
@@ -391,73 +891,127 @@ export default class Session implements WebTransport {
 			this.#sendTransportParameters();
 		}
 
+		this.#opened = true;
 		this.#readyResolve();
 	}
 
-	#handleMessage(event: MessageEvent) {
-		if (!(event.data instanceof ArrayBuffer)) return;
-
-		const data = new Uint8Array(event.data);
+	#onData(data: Uint8Array) {
+		if (this.#closed) return;
 		this.#lastRecvAt = Date.now();
 		try {
-			if (this.#version === "qmux-01") {
-				// QMux01: each WS message is a record containing one or more frames
+			if (usesRecords(this.#version)) {
+				if (BigInt(data.byteLength) > this.#ourParams.maxRecordSize) {
+					throw new Error(
+						`record exceeds our max_record_size (${data.byteLength} > ${this.#ourParams.maxRecordSize})`,
+					);
+				}
+				// Record-framed drafts: each WS message is a record with one or more frames
 				const frames = Frame.decodeRecord(data);
 				for (const frame of frames) {
 					this.#recvFrame(frame);
 				}
 			} else {
+				// draft-00 §5.2: `max_frame_size` bounds the whole frame, header
+				// included, and may only be raised from its initial value — which we
+				// never do, so the initial value is what a peer may send. Each message
+				// is one frame here. The legacy binding predates the parameter and
+				// negotiates nothing, so nothing bounds it.
+				if (this.#version === "qmux-00" && data.byteLength > Frame.MAX_FRAME_SIZE) {
+					throw new Error(`frame exceeds max_frame_size (${data.byteLength} > ${Frame.MAX_FRAME_SIZE})`);
+				}
 				const frame = Frame.decode(data, this.#version);
 				if (frame !== null) {
 					this.#recvFrame(frame);
 				}
 			}
 		} catch (error) {
-			console.error("Failed to decode frame:", error);
-			this.close({ closeCode: 1002, reason: "Protocol violation" });
+			// A decode failure or a frame that violates a negotiated limit is fatal.
+			console.error("Protocol violation:", error);
+			this.#sendConnectionClose(1002, "Protocol violation");
+			this.#abort(1002, "Protocol violation", error);
 		}
 	}
 
-	#handleError(event: Event) {
-		if (this.#closed) return;
-
-		this.#closed = new Error(`WebSocket error: ${event.type}`);
-		this.#close(1006, "WebSocket error");
-	}
-
-	#handleClose(event: CloseEvent) {
-		if (this.#closed) return;
-
-		this.#closed = new Error(`Connection closed: ${event.code} ${event.reason}`);
-		this.#close(event.code, event.reason);
-	}
-
 	#recvFrame(frame: Frame.Any) {
+		if (this.#closed) return;
+		// Draft-02: QX_TRANSPORT_PARAMETERS MUST be the first frame, and only the
+		// first. A non-params frame before params, or a second params frame, is a
+		// PROTOCOL_VIOLATION. (decodeRecord drops leading PADDING before we get here.)
+		if (this.#version === "qmux-02") {
+			const isParams = frame.type === "transport_parameters";
+			if (isParams === this.#paramsReceived) {
+				throw new Error("QX_TRANSPORT_PARAMETERS must be the first frame");
+			}
+		}
+
 		if (frame.type === "stream") {
 			this.#handleStreamFrame(frame);
 		} else if (frame.type === "reset_stream") {
 			this.#handleResetStream(frame);
 		} else if (frame.type === "stop_sending") {
 			this.#handleStopSending(frame);
-		} else if (frame.type === "connection_close") {
-			this.#closeReason = new Error(`Connection closed: ${frame.code.value}: ${frame.reason}`);
-			this.#ws.close();
+		} else if (frame.type === "application_close" || frame.type === "connection_close") {
+			this.#closeReason ??= new Error(`Connection closed: ${frame.code.value} ${frame.reason}`);
+			if (frame.type === "application_close") {
+				// APPLICATION_CLOSE (0x1d): the peer closed the session deliberately —
+				// graceful, so `closed` fulfills with its code/reason.
+				this.#close(Number(frame.code.value), frame.reason);
+			} else {
+				// CONNECTION_CLOSE (0x1c): the peer hit a protocol violation or
+				// transport error, so `closed` rejects. A termination with *no* close
+				// frame at all is a drop, which #abort also handles.
+				this.#abort(Number(frame.code.value), frame.reason);
+			}
+			this.#transportClose();
 		} else if (frame.type === "transport_parameters") {
 			this.#handleTransportParameters(frame.params);
 		} else if (frame.type === "max_data") {
 			this.#connCredit.increaseMax(frame.max);
 		} else if (frame.type === "max_stream_data") {
+			this.#validateSendId(frame.id, "MAX_STREAM_DATA");
 			const flow = this.#streamFlow.get(frame.id.value.value);
 			if (flow) flow.sendCredit.increaseMax(frame.max);
 		} else if (frame.type === "max_streams_bidi") {
 			this.#bidiStreamCredit.increaseMax(frame.max);
 		} else if (frame.type === "max_streams_uni") {
 			this.#uniStreamCredit.increaseMax(frame.max);
+		} else if (frame.type === "datagram") {
+			// `max_datagram_frame_size` is negotiated: we advertised the largest
+			// DATAGRAM frame we're willing to receive, so a peer that sends one we
+			// never accepted — or one larger than we advertised — has violated the
+			// contract. Per RFC 9221 that's a fatal PROTOCOL_VIOLATION, not a
+			// droppable frame; throwing here closes the session via #onData (matching
+			// the Rust implementation's DatagramsUnsupported / FrameTooLarge).
+			//
+			// The limit bounds the whole frame, whose size depends on the wire form:
+			// the no-length `0x30` form is just a type byte plus payload, while `0x31`
+			// adds a length varint. The decoder records which arrived so we can size
+			// it exactly.
+			if (this.#ourParams.maxDatagramFrameSize === 0n) {
+				throw new Error("received a DATAGRAM but did not advertise datagram support");
+			}
+			const len = frame.data.byteLength;
+			const header = frame.lengthPrefixed === false ? 1 : 1 + VarInt.from(len).size();
+			const frameSize = BigInt(header + len);
+			if (frameSize > this.#ourParams.maxDatagramFrameSize) {
+				throw new Error("received a DATAGRAM larger than our advertised max_datagram_frame_size");
+			}
+			this.datagrams.push(frame.data);
 		} else if (frame.type === "ping_request") {
+			// Draft-02: request sequence numbers must strictly increase.
+			if (this.#version === "qmux-02") {
+				if (this.#lastPingRecv !== undefined && frame.sequence <= this.#lastPingRecv) {
+					throw new Error("QX_PING request sequence must strictly increase");
+				}
+				this.#lastPingRecv = frame.sequence;
+			}
 			// Respond to ping requests
 			this.#sendPriorityFrame({ type: "ping_response", sequence: frame.sequence });
 		} else if (frame.type === "ping_response") {
-			// Ping response received, no action needed
+			// Draft-02: a response must echo a sequence we actually sent (0..nextPingSeq).
+			if (this.#version === "qmux-02" && frame.sequence >= BigInt(this.#nextPingSeq)) {
+				throw new Error("QX_PING response echoed a sequence we never sent");
+			}
 		} else if (
 			frame.type === "data_blocked" ||
 			frame.type === "stream_data_blocked" ||
@@ -470,6 +1024,12 @@ export default class Session implements WebTransport {
 
 	#handleTransportParameters(params: TransportParams) {
 		if (this.#paramsReceived) return;
+		// Record-framed drafts: an advertised max_record_size MUST NOT go below the
+		// default minimum. Omitted values decode to the default, so only an explicit
+		// smaller value trips this (TRANSPORT_PARAMETER_ERROR).
+		if (usesRecords(this.#version) && params.maxRecordSize < Frame.DEFAULT_MAX_RECORD_SIZE) {
+			throw new Error("max_record_size below the default minimum");
+		}
 		this.#paramsReceived = true;
 		this.#peerParams = params;
 
@@ -477,8 +1037,28 @@ export default class Session implements WebTransport {
 		this.#bidiStreamCredit.increaseMax(params.initialMaxStreamsBidi);
 		this.#uniStreamCredit.increaseMax(params.initialMaxStreamsUni);
 
-		// Update per-stream send credits for locally-opened streams created before params arrived.
-		// Peer-opened streams can't exist yet (params are the first frame on the wire).
+		// Resolve the datagram send limit. Datagrams are a QMux01-only feature, so
+		// they stay disabled on any other wire format. Otherwise whether we may
+		// *send* depends solely on the peer's willingness to receive (RFC 9221):
+		// 0 means unsupported.
+		if (usesRecords(this.#version) && params.maxDatagramFrameSize > 0n) {
+			// A datagram must fit in one record, so the frame is capped by the
+			// smaller of the peer's datagram-frame limit and its record size.
+			const cap =
+				params.maxRecordSize < params.maxDatagramFrameSize ? params.maxRecordSize : params.maxDatagramFrameSize;
+			// We encode the length-prefixed form (0x31): one type byte plus a length
+			// varint sized for `cap`. Subtracting it keeps the frame within the limit.
+			const overhead = BigInt(1 + VarInt.from(cap).size());
+			const payload = cap > overhead ? cap - overhead : 0n;
+			this.datagrams.setMaxDatagramSize(Number(payload));
+		}
+
+		// Update per-stream send credits for streams created before params arrived.
+		// The direction-only limit below is correct for locally-opened streams; we
+		// rely on a conforming peer sending TRANSPORT_PARAMETERS as its first frame,
+		// so no peer-opened stream exists here yet. This is NOT enforced — a peer
+		// that interleaved a STREAM frame ahead of its params would be mis-credited
+		// (a peer-opened bidi stream's send limit is bidi_local, cf. #handleStreamFrame).
 		for (const [streamIdVal, flow] of this.#streamFlow) {
 			const id = new Stream.Id(VarInt.from(streamIdVal));
 			const sendLimit =
@@ -495,7 +1075,7 @@ export default class Session implements WebTransport {
 	 * (or the single non-zero one). If both are zero, idle timeouts are disabled.
 	 */
 	#effectiveIdleTimeoutMs(): bigint {
-		if (this.#version !== "qmux-01") return 0n;
+		if (!usesRecords(this.#version)) return 0n;
 		const a = this.#ourParams.maxIdleTimeout;
 		const b = this.#peerParams.maxIdleTimeout;
 		if (a === 0n && b === 0n) return 0n;
@@ -509,8 +1089,34 @@ export default class Session implements WebTransport {
 		if (timeoutMs === 0n) return;
 		// Poll at a fraction of the timeout — frequent enough to trigger pings on time
 		// but not so frequent it burns CPU on otherwise-quiet sessions.
-		const tickMs = Math.max(50, Number(timeoutMs) / 6);
+		const tickMs = Math.max(50, Number(timeoutMs) / 10);
 		this.#idleTimer = setInterval(() => this.#idleTick(Number(timeoutMs)), tickMs);
+	}
+
+	/**
+	 * Newest activity that counts toward the idle deadline.
+	 *
+	 * A received frame always restarts the timer: it is the only direct proof the
+	 * peer is still there. A send restarts it too, but at most once per receive
+	 * (RFC 9000 §10.1). That proviso is what keeps the deadline reachable: our own
+	 * keep-alive pings advance `#lastSendAt`, so counting every send would let them
+	 * restart the very deadline they exist to test, and a peer that goes silent
+	 * while its socket still accepts our writes would never be reclaimed.
+	 *
+	 * Crediting the first send after each receive is what still lets a mostly
+	 * one-way sender stay open — its peer answers the keep-alive, and each answer
+	 * re-arms the credit.
+	 */
+	#idleActivityAt(): number {
+		if (this.#lastRecvAt > this.#recvSeen) {
+			this.#recvSeen = this.#lastRecvAt;
+			this.#sendCredit = true;
+		}
+		if (this.#sendCredit && this.#lastSendAt > this.#sendResetAt) {
+			this.#sendResetAt = this.#lastSendAt;
+			this.#sendCredit = false;
+		}
+		return Math.max(this.#recvSeen, this.#sendResetAt);
 	}
 
 	#idleTick(timeoutMs: number) {
@@ -519,37 +1125,46 @@ export default class Session implements WebTransport {
 			return;
 		}
 		const now = Date.now();
-		if (now - this.#lastRecvAt > timeoutMs) {
-			// Peer has gone silent past the negotiated limit.
-			this.#closeReason = new Error("idle timeout");
-			this.#ws.close();
-			if (this.#idleTimer) clearInterval(this.#idleTimer);
+		if (now - this.#idleActivityAt() > timeoutMs) {
+			// No qualifying activity within the negotiated limit. Abnormal:
+			// without a rejection this is indistinguishable from a graceful close(), which
+			// also settles with closeCode 0.
+			this.#closeReason ??= new Error("idle timeout");
+			this.#abort(0, "idle timeout");
+			this.#transportClose();
 			return;
 		}
-		// Keep-alive: nudge the peer when our outbound side has been silent for a third
-		// of the timeout. Any frame counts as activity, so this only fires when truly idle.
-		if (now - this.#lastSendAt > timeoutMs / 3) {
+		// Probe a silent receiver even while we send. A busy 0.7.x sender also
+		// needs us to ping on outbound silence because it never probes us.
+		const probeAfter = (timeoutMs * 3) / 10;
+		if (
+			now - Math.max(this.#lastRecvAt, this.#lastProbeAt) >= probeAfter ||
+			now - Math.max(this.#lastSendAt, this.#lastProbeAt) >= timeoutMs / 3
+		) {
+			this.#lastProbeAt = now;
 			const seq = this.#nextPingSeq;
-			this.#nextPingSeq = (this.#nextPingSeq + 1) >>> 0;
+			// Monotonic (never wraps within a session's life): the draft-02
+			// strictly-increasing rule requires it, and it must not wrap earlier
+			// than the Rust peer's u64 counter or a valid ping would be rejected.
+			this.#nextPingSeq += 1;
 			try {
 				this.#sendPriorityFrame({ type: "ping_request", sequence: BigInt(seq) });
-			} catch {
+			} catch (e) {
 				// Best effort — if the send fails, the close path will fire shortly.
+				// Log a breadcrumb so a never-fire encoder bug doesn't vanish silently.
+				console.warn("qmux: keep-alive ping failed", e);
 			}
 		}
 	}
 
-	async #claimSendCredit(streamId: bigint, desired: bigint): Promise<bigint> {
-		const flow = this.#streamFlow.get(streamId);
-		if (!flow) return desired;
-
+	async #claimSendCredit(flow: StreamFlowState, desired: bigint, signal: AbortSignal): Promise<bigint> {
 		while (true) {
 			// 1. Try stream credit
 			const streamClaimed = flow.sendCredit.tryClaim(desired);
 			if (streamClaimed === 0n) {
-				if (this.#closed) throw this.#closeReason || new Error("Connection closed");
+				if (this.#closed) throw this.#closed;
 				// Wait for stream credit, then release and retry to coordinate with conn credit
-				const claimed = await flow.sendCredit.claim(desired);
+				const claimed = await flow.sendCredit.claim(desired, signal);
 				flow.sendCredit.release(claimed);
 				continue;
 			}
@@ -558,8 +1173,8 @@ export default class Session implements WebTransport {
 			const connClaimed = this.#connCredit.tryClaim(streamClaimed);
 			if (connClaimed === 0n) {
 				flow.sendCredit.release(streamClaimed);
-				if (this.#closed) throw this.#closeReason || new Error("Connection closed");
-				const claimed = await this.#connCredit.claim(1n);
+				if (this.#closed) throw this.#closed;
+				const claimed = await this.#connCredit.claim(1n, signal);
 				this.#connCredit.release(claimed);
 				continue;
 			}
@@ -596,32 +1211,34 @@ export default class Session implements WebTransport {
 		return true;
 	}
 
-	#accountConsumed(streamId: bigint, bytes: number) {
-		if (!isQmux(this.#version) || bytes === 0) return;
-
-		// Track connection-level consumed (stable, not reset by per-stream updates)
+	/** Connection-level credit. Accounted when bytes are delivered to the
+	 *  application or deliberately discarded, never merely on receipt. This keeps
+	 *  completed-but-unread streams inside the aggregate receive-memory window.
+	 *  `recvDataConsumed` is cumulative. */
+	#accountConnConsumed(bytes: number | bigint) {
+		if (!isQmux(this.#version) || bytes === 0 || bytes === 0n) return;
 		this.#recvDataConsumed += BigInt(bytes);
+		this.#maybeSendMaxData();
+	}
 
+	/** Stream-level credit. Accounted on *delivery* to the application (driven by
+	 *  RecvStream.onConsume), so MAX_STREAM_DATA tracks the read rate and the peer
+	 *  can't buffer more than one window ahead of a slow reader. `recvConsumed`
+	 *  is cumulative. */
+	#accountStreamConsumed(streamId: bigint, bytes: number) {
+		if (!isQmux(this.#version) || bytes === 0) return;
 		const flow = this.#streamFlow.get(streamId);
 		if (flow) {
 			flow.recvConsumed += BigInt(bytes);
 			this.#maybeSendMaxStreamData(streamId, flow);
 		}
-		this.#maybeSendMaxData();
 	}
 
 	#maybeSendMaxData() {
-		const window = this.#ourParams.initialMaxData;
-		if (window === 0n) return;
-
-		const threshold = window / 2n;
-		if (this.#recvDataConsumed >= threshold) {
-			const newMax = this.#recvDataOffset + window;
-			if (newMax > this.#recvDataMax) {
-				this.#recvDataMax = newMax;
-				this.#recvDataConsumed = 0n;
-				this.#sendPriorityFrame({ type: "max_data", max: newMax });
-			}
+		const newMax = replenishWindow(this.#recvDataConsumed, this.#recvDataMax, this.#ourParams.initialMaxData);
+		if (newMax !== null) {
+			this.#recvDataMax = newMax;
+			this.#sendPriorityFrame({ type: "max_data", max: newMax });
 		}
 	}
 
@@ -639,16 +1256,12 @@ export default class Session implements WebTransport {
 			initialWindow = this.#ourParams.initialMaxStreamDataUni;
 		}
 
-		if (initialWindow === 0n) return;
-
-		const threshold = initialWindow / 2n;
-		if (flow.recvConsumed >= threshold) {
-			const newMax = flow.recvOffset + initialWindow;
-			if (newMax > flow.recvMax) {
-				flow.recvMax = newMax;
-				flow.recvConsumed = 0n;
-				this.#sendPriorityFrame({ type: "max_stream_data", id, max: newMax });
-			}
+		// `recvConsumed` only grows on delivery to the application, so a stalled
+		// reader stops replenishing and the peer's send credit drains to the window.
+		const newMax = replenishWindow(flow.recvConsumed, flow.recvMax, initialWindow);
+		if (newMax !== null) {
+			flow.recvMax = newMax;
+			this.#sendPriorityFrame({ type: "max_stream_data", id, max: newMax });
 		}
 	}
 
@@ -667,6 +1280,42 @@ export default class Session implements WebTransport {
 		}
 	}
 
+	#recvOpen(dir: Stream.DirType): RecvOpen {
+		return dir === Stream.Dir.Bi ? this.#recvOpenBi : this.#recvOpenUni;
+	}
+
+	/** Account the previously-unseen tail declared by RESET_STREAM.
+	 *
+	 * Drafts through -02 were emitted by implementations that used an incorrect
+	 * zero final size, so tolerate a value below the bytes already received. The
+	 * stricter FINAL_SIZE_ERROR check starts with draft-03; meanwhile the larger
+	 * of the two values still prevents a reset from undoing flow-control usage. */
+	#accountReset(frame: Frame.ResetStream): bigint | null {
+		if (!isQmux(this.#version)) return 0n;
+
+		const streamId = frame.id.value.value;
+		const flow = this.#streamFlow.get(streamId);
+		const received = flow?.recvOffset ?? 0n;
+		// TODO(qmux-03): Once draft-03 is implemented, reject finalSize < received
+		// (and conflicting terminal final sizes) with FINAL_SIZE_ERROR instead of
+		// applying this draft-00/-01/-02 compatibility fallback.
+		const finalSize = frame.finalSize > received ? frame.finalSize : received;
+		const gap = finalSize - received;
+
+		const recvMax =
+			flow?.recvMax ??
+			(frame.id.dir === Stream.Dir.Bi
+				? this.#ourParams.initialMaxStreamDataBidiRemote
+				: this.#ourParams.initialMaxStreamDataUni);
+		if (finalSize > recvMax || this.#recvDataOffset + gap > this.#recvDataMax) {
+			return null;
+		}
+
+		this.#recvDataOffset += gap;
+		if (flow) flow.recvOffset = finalSize;
+		return gap;
+	}
+
 	/** Delete stream flow state only when both send and recv sides are gone. */
 	#maybeDeleteStreamFlow(streamId: bigint) {
 		if (!this.#sendStreams.has(streamId) && !this.#recvStreams.has(streamId)) {
@@ -678,11 +1327,11 @@ export default class Session implements WebTransport {
 		}
 	}
 
-	async #handleStreamFrame(frame: Frame.Data) {
-		if (frame.data.byteLength > MAX_FRAME_PAYLOAD) {
-			this.close({ closeCode: 1002, reason: "frame too large" });
-			return;
-		}
+	#handleStreamFrame(frame: Frame.Data) {
+		// The read loop can still deliver frames after #close() has torn down the
+		// incoming-stream controllers and #recvStreams; drop them, matching the
+		// #sendDatagram/#sendPriorityFrame post-close guards.
+		if (this.#closed) return;
 
 		const streamId = frame.id.value.value;
 
@@ -690,8 +1339,17 @@ export default class Session implements WebTransport {
 			throw new Error("Invalid stream ID direction");
 		}
 
-		let stream = this.#recvStreams.get(streamId);
-		if (!stream) {
+		let recv = this.#recvStreams.get(streamId);
+		if (
+			isQmux(this.#version) &&
+			frame.id.serverInitiated !== this.#isServer &&
+			!recv &&
+			this.#recvOpen(frame.id.dir).isClosed(frame.id.index)
+		) {
+			return;
+		}
+
+		if (!recv) {
 			// We created the stream, we can skip it.
 			if (frame.id.serverInitiated === this.#isServer) {
 				return;
@@ -706,9 +1364,11 @@ export default class Session implements WebTransport {
 			if (isQmux(this.#version)) {
 				const credit = frame.id.dir === Stream.Dir.Bi ? this.#recvBiCredit : this.#recvUniCredit;
 				if (!credit.receiveUpTo(frame.id.index + 1n)) {
-					this.close({ closeCode: 1002, reason: "stream limit exceeded" });
+					this.#sendConnectionClose(1002, "stream limit exceeded");
+					this.#abort(1002, "stream limit exceeded");
 					return;
 				}
+				this.#recvOpen(frame.id.dir).record(frame.id.index);
 			}
 
 			// Initialize flow control state for new stream
@@ -723,6 +1383,8 @@ export default class Session implements WebTransport {
 
 				this.#streamFlow.set(streamId, {
 					sendCredit: new Credit(sendMax),
+					sendOffset: 0n,
+					sendQueued: 0n,
 					recvMax,
 					recvOffset: 0n,
 					recvConsumed: 0n,
@@ -731,139 +1393,261 @@ export default class Session implements WebTransport {
 
 			// Validate recv flow control before accepting
 			if (!this.#accountRecv(streamId, frame.data.byteLength)) {
-				this.close({ closeCode: 1002, reason: "flow control error" });
+				this.#sendConnectionClose(1002, "flow control error");
+				this.#abort(1002, "flow control error");
 				return;
 			}
 
-			const reader = new ReadableStream<Uint8Array>({
-				start: (controller) => {
-					stream = controller;
-					this.#recvStreams.set(streamId, controller);
+			let accepted = false;
+			let terminal = false;
+			let streamCreditReplenished = false;
+			const maybeReplenishStreamCredit = () => {
+				if (!accepted || !terminal || streamCreditReplenished) return;
+				streamCreditReplenished = true;
+				this.#replenishStreamCredit(frame.id.dir);
+			};
+			const onAccept = () => {
+				accepted = true;
+				maybeReplenishStreamCredit();
+			};
+			const onTerminal = () => {
+				terminal = true;
+				maybeReplenishStreamCredit();
+			};
+
+			const recvStream = new RecvStream(
+				(bytes) => {
+					this.#accountStreamConsumed(streamId, bytes);
+					this.#accountConnConsumed(bytes);
 				},
-				cancel: () => {
+				(discarded, reason) => {
+					this.#accountConnConsumed(discarded);
+					// Stay registered until FIN/RESET, like a refused stream, so late data
+					// and the reset gap are still counted and credited back.
 					this.#sendPriorityFrame({
 						type: "stop_sending",
 						id: frame.id,
-						code: VarInt.from(0),
+						code: VarInt.from(resetCode(reason)),
 					});
-
-					this.#recvStreams.delete(streamId);
-					this.#replenishStreamCredit(frame.id.dir);
-					this.#maybeDeleteStreamFlow(streamId);
 				},
-			});
+				onTerminal,
+			);
+			this.#recvStreams.set(streamId, recvStream);
+			recv = recvStream;
+			const reader = recvStream.readable;
 
-			if (!stream) {
-				throw new Error("ReadableStream didn't call start");
-			}
+			const onDrop = (err: Error) => {
+				this.#accountConnConsumed(recvStream.error(err));
+			};
 
 			if (frame.id.dir === Stream.Dir.Bi) {
 				// Incoming bidirectional stream
-				const writer = new WritableStream<Uint8Array>({
-					start: (controller) => {
-						this.#sendStreams.set(streamId, controller);
-					},
-					write: async (chunk) => {
-						await Promise.race([this.#sendStreamData(frame.id, chunk), this.closed]);
-					},
-					abort: (e) => {
-						console.warn("abort", e);
-						this.#sendPriorityFrame({
-							type: "reset_stream",
-							id: frame.id,
-							code: VarInt.from(0),
-						});
+				const writer = this.#createSendStream(frame.id, DEFAULT_SEND_ORDER);
 
-						this.#sendStreams.delete(streamId);
-						this.#maybeDeleteStreamFlow(streamId);
-					},
-					close: async () => {
-						await Promise.race([
-							this.#sendFrame({
-								type: "stream",
-								id: frame.id,
-								data: new Uint8Array(),
-								fin: true,
-							}),
-							this.closed,
-						]);
-
-						this.#sendStreams.delete(streamId);
-						this.#maybeDeleteStreamFlow(streamId);
-					},
-				});
-
-				this.#incomingBidirectionalStreams.enqueue({ readable: reader, writable: writer });
+				if (!this.#incomingBidirectionalQueue.push({ readable: reader, writable: writer }, onAccept, onDrop)) {
+					// Keep the refused stream registered until FIN/RESET so in-flight frames
+					// cannot repeatedly reopen it. RecvStream rejects subsequent pushes,
+					// letting the receive path account them as deliberately discarded.
+					onDrop(new Error("incoming stream acceptor cancelled"));
+				}
 			} else {
-				this.#incomingUnidirectionalStreams.enqueue(reader);
+				if (!this.#incomingUnidirectionalQueue.push(reader, onAccept, onDrop)) {
+					onDrop(new Error("incoming stream acceptor cancelled"));
+				}
 			}
 		} else {
 			// Existing stream — validate recv flow control
 			if (!this.#accountRecv(streamId, frame.data.byteLength)) {
-				this.close({ closeCode: 1002, reason: "flow control error" });
+				this.#sendConnectionClose(1002, "flow control error");
+				this.#abort(1002, "flow control error");
 				return;
 			}
 		}
 
 		if (frame.data.byteLength > 0) {
-			stream.enqueue(frame.data);
-			// Account consumed when data is enqueued to the reader
-			this.#accountConsumed(streamId, frame.data.byteLength);
+			// A refused/reset/cancelled stream discards new in-flight data. Discarded
+			// bytes free memory immediately and therefore count as consumed; buffered
+			// bytes advance both flow-control windows only when RecvStream delivers them.
+			if (!recv.push(frame.data)) this.#accountConnConsumed(frame.data.byteLength);
 		}
 
 		if (frame.fin) {
-			stream.close();
+			recv.finish();
 			this.#recvStreams.delete(streamId);
-			if (frame.id.serverInitiated !== this.#isServer) {
-				this.#replenishStreamCredit(frame.id.dir);
-			}
 			this.#maybeDeleteStreamFlow(streamId);
 		}
 	}
 
 	#handleResetStream(frame: Frame.ResetStream) {
-		const streamId = frame.id.value.value;
-		const stream = this.#recvStreams.get(streamId);
-		if (!stream) return;
-
-		stream.error(new Error(`RESET_STREAM: ${frame.code.value}`));
-		this.#recvStreams.delete(streamId);
-		if (frame.id.serverInitiated !== this.#isServer) {
-			this.#replenishStreamCredit(frame.id.dir);
+		// A RESET_STREAM_AT frame (reliableSize present, draft-02) is only legal if
+		// we advertised the `reset_stream_at` transport parameter. Receiving it
+		// otherwise — or on an earlier draft, which never advertises it — is a
+		// PROTOCOL_VIOLATION. Plain RESET_STREAM is always allowed.
+		if (frame.reliableSize !== undefined && !this.#ourParams.resetStreamAt) {
+			throw new Error("RESET_STREAM_AT received without advertising reset_stream_at");
 		}
+		if (!frame.id.canRecv(this.#isServer)) {
+			throw new Error("Invalid stream ID direction");
+		}
+
+		const streamId = frame.id.value.value;
+		const recv = this.#recvStreams.get(streamId);
+		const peerInitiated = frame.id.serverInitiated !== this.#isServer;
+
+		if (!recv) {
+			// A terminal peer-initiated stream stays terminal. In particular, a
+			// duplicate RESET must not consume its final size twice.
+			if (isQmux(this.#version) && peerInitiated && this.#recvOpen(frame.id.dir).isClosed(frame.id.index)) {
+				return;
+			}
+			// A locally-created receive half that is no longer live is already closed.
+			if (!peerInitiated) return;
+
+			if (isQmux(this.#version)) {
+				const credit = frame.id.dir === Stream.Dir.Bi ? this.#recvBiCredit : this.#recvUniCredit;
+				if (!credit.receiveUpTo(frame.id.index + 1n)) {
+					this.#sendConnectionClose(1002, "stream limit exceeded");
+					this.#abort(1002, "stream limit exceeded");
+					return;
+				}
+			}
+		}
+
+		const resetGap = this.#accountReset(frame);
+		if (resetGap === null) {
+			this.#sendConnectionClose(1002, "flow control error");
+			this.#abort(1002, "flow control error");
+			return;
+		}
+
+		if (!recv) {
+			// The final-size gap consumes connection flow control, but it can never
+			// occupy receive memory, so it is immediately eligible to replenish the
+			// connection window.
+			this.#accountConnConsumed(resetGap);
+			if (isQmux(this.#version)) this.#recvOpen(frame.id.dir).record(frame.id.index);
+			this.#replenishStreamCredit(frame.id.dir);
+			return;
+		}
+
+		const discarded = recv.reset(new StreamError(streamCode(frame.code.value), "RESET_STREAM"));
+		this.#accountConnConsumed(resetGap + BigInt(discarded));
+		this.#recvStreams.delete(streamId);
 		this.#maybeDeleteStreamFlow(streamId);
+	}
+
+	// RFC 9000 §19.5/§19.10 permit retired local IDs, but not unallocated IDs.
+	#validateSendId(id: Stream.Id, frame: "MAX_STREAM_DATA" | "STOP_SENDING") {
+		if (!id.canSend(this.#isServer)) {
+			throw new Error(`${frame} on a receive-only stream`);
+		}
+		if (id.serverInitiated === this.#isServer) {
+			const next = id.dir === Stream.Dir.Uni ? this.#nextUniStreamId : this.#nextBiStreamId;
+			if (id.index >= next) throw new Error(`${frame} on an unopened local stream`);
+		}
 	}
 
 	#handleStopSending(frame: Frame.StopSending) {
-		const streamId = frame.id.value.value;
-		const stream = this.#sendStreams.get(streamId);
+		this.#validateSendId(frame.id, "STOP_SENDING");
+		const stream = this.#sendStreams.get(frame.id.value.value);
 		if (!stream) return;
 
-		stream.error(new Error(`STOP_SENDING: ${frame.code.value}`));
-		this.#sendStreams.delete(streamId);
+		const stopped = new StreamError(streamCode(frame.code.value), "STOP_SENDING");
+		stream.controller.error(stopped);
+		this.#resetSendStream(frame.id, frame.code, stopped);
+	}
 
-		this.#sendPriorityFrame({
-			type: "reset_stream",
-			id: frame.id,
-			code: frame.code,
-		});
+	/** Reset a send half: cancel its pending write, drop its queued frame, and
+	 *  send RESET_STREAM. Runs once, for whichever of a local abort or the
+	 *  peer's STOP_SENDING comes first. */
+	#resetSendStream(id: Stream.Id, code: VarInt, reason: unknown) {
+		const streamId = id.value.value;
+		const stream = this.#sendStreams.get(streamId);
+		if (!stream) return;
+		this.#sendStreams.delete(streamId);
+		stream.cancel.abort(reason);
+
+		const err = reason instanceof Error ? reason : new Error("stream aborted");
+		const dropped = this.#scheduler?.dropStream(streamId, err) ?? false;
+		// A frame the scheduler already handed to the socket still reaches the
+		// peer, so the final size must count it.
+		const flow = this.#streamFlow.get(streamId);
+		const finalSize = flow ? flow.sendOffset + (dropped ? 0n : flow.sendQueued) : 0n;
+		this.#sendPriorityFrame({ type: "reset_stream", id, code, finalSize });
 
 		this.#maybeDeleteStreamFlow(streamId);
 	}
 
-	#sendTransportParameters() {
-		const frame: Frame.TransportParameters = {
-			type: "transport_parameters",
-			params: this.#ourParams,
-		};
-		// QMux01 over WebSocket uses the WS message boundary as the implicit record
-		// boundary; no extra size prefix is required.
-		this.#sendBytes(Frame.encode(frame, this.#version));
+	/** Create a send half's writable, registered until it closes or resets. */
+	#createSendStream(id: Stream.Id, sendOrder: number): WritableStream<Uint8Array> {
+		const streamId = id.value.value;
+		const cancel = new AbortController();
+		const writable = new WritableStream<Uint8Array>({
+			start: (controller) => {
+				this.#sendStreams.set(streamId, { controller, cancel });
+				// The sink's abort() runs only after an in-flight write settles, and
+				// that write may be waiting for credit, so reset on the signal instead.
+				controller.signal.addEventListener(
+					"abort",
+					() => {
+						const reason: unknown = controller.signal.reason;
+						this.#resetSendStream(id, VarInt.from(resetCode(reason)), reason);
+					},
+					{ once: true },
+				);
+			},
+			write: (chunk) => this.#sendStreamData(id, chunk, cancel.signal),
+			close: async () => {
+				await this.#sendStreamFin(id);
+
+				this.#sendStreams.delete(streamId);
+				this.#scheduler?.forget(streamId);
+				this.#maybeDeleteStreamFlow(streamId);
+			},
+		});
+		this.#attachSendOrder(writable, streamId, sendOrder);
+		return writable;
 	}
 
-	/** Send raw frame bytes, validating against the peer's max_record_size for QMux01. */
-	#sendBytes(bytes: Uint8Array) {
-		if (this.#version === "qmux-01") {
+	#sendTransportParameters() {
+		// QMux01 over WebSocket uses the WS message boundary as the implicit record
+		// boundary; no extra size prefix is required. This is the first frame on the
+		// wire, so it leads the control queue ahead of any stream data.
+		this.#sendPriorityFrame({ type: "transport_parameters", params: this.#ourParams });
+	}
+
+	/** The largest STREAM frame the peer accepts, in bytes.
+	 *
+	 * Record-framed drafts negotiate it: a frame rides in one record, so the
+	 * peer's `max_record_size` is the limit (the draft-01 default until its
+	 * TRANSPORT_PARAMETERS arrive, so we never send something it would reject).
+	 * draft-00 and the legacy binding have no record layer and negotiate nothing,
+	 * so draft-00's whole-frame `max_frame_size` stands in. */
+	#sendFrameBudget(): bigint {
+		if (!usesRecords(this.#version)) return BigInt(Frame.MAX_FRAME_SIZE);
+		return this.#paramsReceived ? this.#peerParams.maxRecordSize : Frame.DEFAULT_MAX_RECORD_SIZE;
+	}
+
+	/** The largest payload we may send in one STREAM frame at `offset`.
+	 *
+	 * This respects the peer's frame budget and the send-only compatibility
+	 * ceiling for released receivers. A `bigint`: the peer's `max_record_size` is
+	 * a varint, so it can exceed what `number` holds exactly. Callers clamp it to
+	 * the bytes they actually have before converting. */
+	#maxStreamPayload(id: Stream.Id, offset: bigint): bigint {
+		const peerMax = Frame.maxStreamPayload(this.#version, this.#sendFrameBudget(), id, offset);
+		const compatibilityMax = BigInt(Frame.MAX_FRAME_PAYLOAD);
+		const max = peerMax < compatibilityMax ? peerMax : compatibilityMax;
+		// Unreachable with a conforming peer: max_record_size is validated against
+		// the draft-01 minimum on arrival. Guard anyway — a zero budget would make
+		// the chunking loops below spin forever instead of failing.
+		if (max === 0n) throw new Error("peer frame limit leaves no room for stream data");
+		return max;
+	}
+
+	/** Validate an encoded record against the peer's max_record_size (QMux01+). */
+	#validateRecordSize(bytes: Uint8Array) {
+		if (usesRecords(this.#version)) {
 			// Before the peer's TRANSPORT_PARAMETERS arrive, use the draft-01 default
 			// (16382) so we don't accidentally send something the peer will reject.
 			const limit = this.#paramsReceived ? this.#peerParams.maxRecordSize : Frame.DEFAULT_MAX_RECORD_SIZE;
@@ -871,91 +1655,145 @@ export default class Session implements WebTransport {
 				throw new Error(`record exceeds peer max_record_size (${bytes.byteLength} > ${limit})`);
 			}
 		}
-		this.#ws.send(bytes);
-		this.#lastSendAt = Date.now();
 	}
 
-	async #sendStreamDataWithFlowControl(id: Stream.Id, streamId: bigint, data: Uint8Array) {
+	/** Encode and enqueue a stream-data/fin frame, resolving once it hits the wire. */
+	async #enqueueStreamFrame(streamId: bigint, frame: Frame.Data) {
+		const scheduler = this.#scheduler;
+		if (!scheduler) throw this.#closed ?? new Error("session not open");
+		const bytes = Frame.encode(frame, this.#version);
+		this.#validateRecordSize(bytes);
+		await scheduler.enqueueStream(streamId, bytes);
+	}
+
+	async #sendStreamDataWithFlowControl(id: Stream.Id, streamId: bigint, data: Uint8Array, signal: AbortSignal) {
+		const flow = this.#streamFlow.get(streamId);
+		if (!flow) throw new Error(`missing flow state for stream ${streamId}`);
+
 		for (let offset = 0; offset < data.byteLength; ) {
-			const remaining = data.byteLength - offset;
-			// Cap by both the static frame-payload ceiling and the peer's record limit
-			// (qmux-01 only — once params are received). Leave 32 bytes of headroom for
-			// the STREAM frame header (frame type + stream id + length varints).
-			let chunkMax = Math.min(remaining, MAX_FRAME_PAYLOAD);
-			if (this.#version === "qmux-01" && this.#paramsReceived) {
-				const peerLimit = Number(this.#peerParams.maxRecordSize) - 32;
-				if (peerLimit > 0) {
-					chunkMax = Math.min(chunkMax, peerLimit);
-				}
-			}
+			// A reset may have landed while the previous frame was in the socket.
+			signal.throwIfAborted();
+			const remaining = BigInt(data.byteLength - offset);
+			// Size from the peer's frame budget and this frame's actual header, then
+			// apply the compatibility ceiling for released receivers.
+			const payloadMax = this.#maxStreamPayload(id, flow.sendOffset);
+			const chunkMax = Number(payloadMax < remaining ? payloadMax : remaining);
 
 			// Claim flow control credit (stream + connection)
-			const allowed = await this.#claimSendCredit(streamId, BigInt(chunkMax));
+			const allowed = await this.#claimSendCredit(flow, BigInt(chunkMax), signal);
+			const release = () => {
+				flow.sendCredit.release(allowed);
+				this.#connCredit.release(allowed);
+			};
+			// The stream may have reset while the claim resolved; no STREAM frame
+			// may follow its RESET_STREAM.
+			if (signal.aborted) {
+				release();
+				throw signal.reason;
+			}
+
 			const sendable = Number(allowed);
-
 			const chunk = data.subarray(offset, offset + sendable);
-
+			flow.sendQueued = allowed;
 			try {
-				await this.#sendFrame({
+				await this.#enqueueStreamFrame(streamId, {
 					type: "stream",
 					id,
+					offset: flow.sendOffset,
 					data: chunk,
 					fin: false,
 				});
 			} catch (e) {
-				// Return claimed credits on send failure
-				if (sendable > 0) {
-					const flow = this.#streamFlow.get(streamId);
-					if (flow) flow.sendCredit.release(BigInt(sendable));
-					this.#connCredit.release(BigInt(sendable));
-				}
-				throw e;
+				release();
+				throw signal.aborted ? signal.reason : e;
+			} finally {
+				flow.sendQueued = 0n;
 			}
 
+			flow.sendOffset += allowed;
 			offset += sendable;
 		}
 	}
 
-	async #sendStreamData(id: Stream.Id, data: Uint8Array) {
+	async #sendStreamData(id: Stream.Id, data: Uint8Array, signal: AbortSignal) {
 		const streamId = id.value.value;
 		if (isQmux(this.#version)) {
-			await this.#sendStreamDataWithFlowControl(id, streamId, data);
+			await this.#sendStreamDataWithFlowControl(id, streamId, data, signal);
 		} else {
-			for (let offset = 0; offset < data.byteLength; offset += MAX_FRAME_PAYLOAD) {
-				const end = Math.min(offset + MAX_FRAME_PAYLOAD, data.byteLength);
+			// The legacy binding carries no offset field, so every frame's header —
+			// and therefore its payload budget — is the same size. The budget is
+			// MAX_FRAME_SIZE there, so it always fits in a number.
+			const chunkMax = Number(this.#maxStreamPayload(id, 0n));
+			for (let offset = 0; offset < data.byteLength; offset += chunkMax) {
+				signal.throwIfAborted();
+				const end = Math.min(offset + chunkMax, data.byteLength);
 				const chunk = data.subarray(offset, end);
-				await this.#sendFrame({
-					type: "stream",
-					id,
-					data: chunk,
-					fin: false,
-				});
+				await this.#enqueueStreamFrame(streamId, { type: "stream", id, data: chunk, fin: false });
 			}
 		}
 	}
 
-	async #sendFrame(frame: Frame.Any) {
-		// Add some backpressure so we don't saturate the connection
-		while (this.#ws.bufferedAmount > 64 * 1024) {
-			await new Promise((resolve) => setTimeout(resolve, 10));
+	/** Send the FIN. Routed through the stream's own queue so it stays ordered
+	 *  after that stream's data (not via the control lane, which would jump ahead). */
+	async #sendStreamFin(id: Stream.Id) {
+		const streamId = id.value.value;
+		const offset = isQmux(this.#version) ? this.#streamFlow.get(streamId)?.sendOffset : undefined;
+		if (isQmux(this.#version) && offset === undefined) {
+			throw new Error(`missing flow state for stream ${streamId}`);
 		}
+		await this.#enqueueStreamFrame(streamId, { type: "stream", id, offset, data: new Uint8Array(), fin: true });
+	}
 
-		this.#sendBytes(Frame.encode(frame, this.#version));
+	/** Enqueue a DATAGRAM frame on the scheduler's bounded, lossy datagram lane —
+	 *  dropped under transport backpressure or once closed, rather than piling up
+	 *  on the (lossless, unbounded) control lane. Size/support checks happen in
+	 *  {@link Datagrams} before we get here. */
+	#sendDatagram(data: Uint8Array) {
+		if (this.#closed) return;
+		const bytes = Frame.encode({ type: "datagram", data }, this.#version);
+		this.#validateRecordSize(bytes);
+		this.#scheduler?.enqueueDatagram(bytes);
 	}
 
 	#sendPriorityFrame(frame: Frame.Any) {
-		this.#sendBytes(Frame.encode(frame, this.#version));
+		// Once closed, the scheduler rejects new control frames; a late reset/stop
+		// from a stream teardown callback must be a no-op, not a throw. (The
+		// graceful CONNECTION_CLOSE is enqueued before #close sets #closed.)
+		if (this.#closed) return;
+		const bytes = Frame.encode(frame, this.#version);
+		this.#validateRecordSize(bytes);
+		this.#scheduler?.enqueueControl(bytes);
 	}
 
-	async createBidirectionalStream(): Promise<WebTransportBidirectionalStream> {
+	/** Register a stream's initial send priority and expose a mutable `sendOrder`
+	 *  accessor on its writable (matching the W3C `WebTransportSendStream` API).
+	 *  Updating it re-prioritizes the stream's queued data immediately. */
+	#attachSendOrder(writable: WritableStream<Uint8Array>, streamId: bigint, initial: number) {
+		this.#scheduler?.setSendOrder(streamId, initial);
+		let order = initial;
+		Object.defineProperty(writable, "sendOrder", {
+			configurable: true,
+			enumerable: true,
+			get: () => order,
+			set: (value: number) => {
+				order = value;
+				this.#scheduler?.setSendOrder(streamId, value);
+			},
+		});
+	}
+
+	/** Open a bidirectional stream. Waits for stream-count credit unless
+	 *  `options.waitUntilAvailable` is `false`; see [[SendStreamOptions]]. */
+	async createBidirectionalStream(options?: SendStreamOptions): Promise<WebTransportBidirectionalStream> {
 		await this.ready;
 
 		if (this.#closed) {
-			throw this.#closeReason || new Error("Connection closed");
+			throw this.#closed;
 		}
 
-		// Wait for stream count permit
-		await this.#bidiStreamCredit.claim(1n);
+		const sendOrder = options?.sendOrder ?? DEFAULT_SEND_ORDER;
+
+		await this.#claimStreamCredit(this.#bidiStreamCredit, options);
 
 		const streamId = Stream.Id.create(this.#nextBiStreamId++, Stream.Dir.Bi, this.#isServer);
 		const streamIdVal = streamId.value.value;
@@ -964,74 +1802,48 @@ export default class Session implements WebTransport {
 		if (isQmux(this.#version)) {
 			this.#streamFlow.set(streamIdVal, {
 				sendCredit: new Credit(this.#peerParams.initialMaxStreamDataBidiRemote),
+				sendOffset: 0n,
+				sendQueued: 0n,
 				recvMax: this.#ourParams.initialMaxStreamDataBidiLocal,
 				recvOffset: 0n,
 				recvConsumed: 0n,
 			});
 		}
 
-		const writer = new WritableStream<Uint8Array>({
-			start: (controller) => {
-				this.#sendStreams.set(streamIdVal, controller);
-			},
-			write: async (chunk) => {
-				await Promise.race([this.#sendStreamData(streamId, chunk), this.closed]);
-			},
-			abort: (e) => {
-				console.warn("abort", e);
-				this.#sendPriorityFrame({
-					type: "reset_stream",
-					id: streamId,
-					code: VarInt.from(0),
-				});
+		const writer = this.#createSendStream(streamId, sendOrder);
 
-				this.#sendStreams.delete(streamIdVal);
-				this.#maybeDeleteStreamFlow(streamIdVal);
+		const recvStream = new RecvStream(
+			(bytes) => {
+				this.#accountStreamConsumed(streamIdVal, bytes);
+				this.#accountConnConsumed(bytes);
 			},
-			close: async () => {
-				await Promise.race([
-					this.#sendFrame({
-						type: "stream",
-						id: streamId,
-						data: new Uint8Array(),
-						fin: true,
-					}),
-					this.closed,
-				]);
-
-				this.#sendStreams.delete(streamIdVal);
-				this.#maybeDeleteStreamFlow(streamIdVal);
-			},
-		});
-
-		const reader = new ReadableStream<Uint8Array>({
-			start: (controller) => {
-				this.#recvStreams.set(streamIdVal, controller);
-			},
-			cancel: async () => {
+			(discarded, reason) => {
+				this.#accountConnConsumed(discarded);
+				// Stay registered until FIN/RESET so late data and the reset gap are credited.
 				this.#sendPriorityFrame({
 					type: "stop_sending",
 					id: streamId,
-					code: VarInt.from(0),
+					code: VarInt.from(resetCode(reason)),
 				});
-
-				this.#recvStreams.delete(streamIdVal);
-				this.#maybeDeleteStreamFlow(streamIdVal);
 			},
-		});
+		);
+		this.#recvStreams.set(streamIdVal, recvStream);
 
-		return { readable: reader, writable: writer };
+		return { readable: recvStream.readable, writable: writer };
 	}
 
-	async createUnidirectionalStream(): Promise<WritableStream<Uint8Array>> {
+	/** Open a unidirectional stream. Waits for stream-count credit unless
+	 *  `options.waitUntilAvailable` is `false`; see [[SendStreamOptions]]. */
+	async createUnidirectionalStream(options?: SendStreamOptions): Promise<WritableStream<Uint8Array>> {
 		await this.ready;
 
 		if (this.#closed) {
 			throw this.#closed;
 		}
 
-		// Wait for stream count permit
-		await this.#uniStreamCredit.claim(1n);
+		const sendOrder = options?.sendOrder ?? DEFAULT_SEND_ORDER;
+
+		await this.#claimStreamCredit(this.#uniStreamCredit, options);
 
 		const streamId = Stream.Id.create(this.#nextUniStreamId++, Stream.Dir.Uni, this.#isServer);
 		const streamIdVal = streamId.value.value;
@@ -1040,115 +1852,189 @@ export default class Session implements WebTransport {
 		if (isQmux(this.#version)) {
 			this.#streamFlow.set(streamIdVal, {
 				sendCredit: new Credit(this.#peerParams.initialMaxStreamDataUni),
+				sendOffset: 0n,
+				sendQueued: 0n,
 				recvMax: 0n,
 				recvOffset: 0n,
 				recvConsumed: 0n,
 			});
 		}
 
-		const session = this;
-
-		const writer = new WritableStream<Uint8Array>({
-			start: (controller) => {
-				session.#sendStreams.set(streamIdVal, controller);
-			},
-			async write(chunk) {
-				await Promise.race([session.#sendStreamData(streamId, chunk), session.closed]);
-			},
-			abort(e) {
-				console.warn("abort", e);
-				session.#sendPriorityFrame({
-					type: "reset_stream",
-					id: streamId,
-					code: VarInt.from(0),
-				});
-
-				session.#sendStreams.delete(streamIdVal);
-				session.#maybeDeleteStreamFlow(streamIdVal);
-			},
-			async close() {
-				await Promise.race([
-					session.#sendFrame({
-						type: "stream",
-						id: streamId,
-						data: new Uint8Array(),
-						fin: true,
-					}),
-					session.closed,
-				]);
-
-				session.#sendStreams.delete(streamIdVal);
-				session.#maybeDeleteStreamFlow(streamIdVal);
-			},
-		});
+		const writer = this.#createSendStream(streamId, sendOrder);
 
 		return writer;
 	}
 
-	#close(code: number, reason: string) {
+	async #claimStreamCredit(credit: Credit, options?: SendStreamOptions): Promise<void> {
+		if (options?.waitUntilAvailable === false) {
+			if (credit.tryClaim(1n) === 0n) throw new DOMException(undefined, "QuotaExceededError");
+			return;
+		}
+		await credit.claim(1n);
+	}
+
+	/** Shared teardown for both terminal transitions: tears down streams,
+	 *  credits, and the scheduler. The caller has already marked the session
+	 *  closed and settled `ready`/`closed` — the only thing that differs between
+	 *  a clean shutdown and a dropped session is which way `closed` settled, and
+	 *  {@link #close} vs {@link #abort} own that choice. */
+	#teardown() {
 		if (this.#idleTimer) {
 			clearInterval(this.#idleTimer);
 			this.#idleTimer = undefined;
 		}
-		this.#closedResolve({
-			closeCode: code,
-			reason,
-		});
 
 		// Fail active streams so consumers unblock
-		try {
-			this.#incomingBidirectionalStreams.close();
-		} catch {}
-		try {
-			this.#incomingUnidirectionalStreams.close();
-		} catch {}
-		for (const c of this.#sendStreams.values()) {
+		this.#incomingBidirectionalQueue.close(this.#closeReason);
+		this.#incomingUnidirectionalQueue.close(this.#closeReason);
+		// Pass the *reason*, not `#closed` (always an Error): a graceful
+		// app-initiated close leaves `#closeReason` unset, so the datagram
+		// readable closes cleanly instead of erroring, matching the incoming
+		// stream controllers below.
+		this.datagrams.close(this.#closeReason);
+		for (const { controller } of this.#sendStreams.values()) {
 			try {
-				c.error(this.#closed);
+				controller.error(this.#closed);
 			} catch {}
 		}
-		for (const c of this.#recvStreams.values()) {
+		const closeErr = this.#closed ?? this.#closeReason ?? new Error("Connection closed");
+		for (const recv of this.#recvStreams.values()) {
 			try {
-				c.error(this.#closed);
+				recv.error(closeErr);
 			} catch {}
 		}
 		this.#sendStreams.clear();
 		this.#recvStreams.clear();
 
-		// Close per-stream credits before clearing the map
+		// Close per-stream credits before clearing the map. Pass the rich close
+		// reason so writes parked in Credit.claim() reject with the same
+		// "Connection closed: <code> <reason>" error as every other teardown path.
 		for (const flow of this.#streamFlow.values()) {
-			flow.sendCredit.close();
+			flow.sendCredit.close(closeErr);
 		}
 		this.#streamFlow.clear();
 
 		// Close global credits so blocked claim() calls reject.
-		this.#connCredit.close();
-		this.#bidiStreamCredit.close();
-		this.#uniStreamCredit.close();
-		this.#recvBiCredit.close();
-		this.#recvUniCredit.close();
+		this.#connCredit.close(closeErr);
+		this.#bidiStreamCredit.close(closeErr);
+		this.#uniStreamCredit.close(closeErr);
+		this.#recvBiCredit.close(closeErr);
+		this.#recvUniCredit.close(closeErr);
+
+		// Reject pending stream writes; already-queued control (e.g. CONNECTION_CLOSE)
+		// still flushes before the socket is torn down.
+		this.#scheduler?.close(closeErr);
 	}
 
+	/** Graceful terminal transition: `closed` **fulfills** with the close code
+	 *  and reason. Per the WebTransport contract this is the only clean outcome —
+	 *  reached by a local {@link close} (which first puts an APPLICATION_CLOSE on
+	 *  the wire) or by receiving a peer's APPLICATION_CLOSE (0x1d). A peer's
+	 *  CONNECTION_CLOSE (0x1c) routes to {@link #abort} instead. Idempotent. */
+	#close(code: number, reason: string) {
+		if (this.#closed) return;
+		this.#closed = this.#closeReason ?? new Error(`Connection closed: ${code} ${reason}`);
+		// The spec fails a session closed while connecting.
+		this.#failed = !this.#opened;
+
+		// Rejecting `ready` is a no-op once it has resolved (i.e. after a
+		// successful open).
+		this.#readyReject(this.#closed);
+		this.#closedResolve({ closeCode: code, reason });
+
+		this.#teardown();
+	}
+
+	/** Abnormal terminal transition: `closed` **rejects** with a
+	 *  `WebTransportError`. Reached on everything that is not a clean shutdown —
+	 *  socket failure, read error, idle timeout, a protocol violation we detected
+	 *  locally, or a peer's CONNECTION_CLOSE (0x1c). Close codes cannot carry this
+	 *  distinction, since they are
+	 *  application-defined (an app closing with 1006 must not look like a dropped
+	 *  socket). `cause`, when given, is preserved as the close reason so the
+	 *  original failure survives on `closed`. Idempotent. */
+	#abort(code: number, reason: string, cause?: unknown) {
+		if (this.#closed) return;
+		if (cause !== undefined) {
+			this.#closeReason ??= cause instanceof Error ? cause : new Error(String(cause));
+		}
+		this.#closed = this.#closeReason ?? new Error(`Connection closed: ${code} ${reason}`);
+		this.#failed = true;
+
+		this.#readyReject(this.#closed);
+		this.#closedReject(new SessionError(this.#closed.message, { cause: this.#closed }));
+
+		this.#teardown();
+	}
+
+	/** Tear down the underlying transport. The meaningful close code/reason
+	 *  already travels in the CONNECTION_CLOSE frame, so the WebSocket-level
+	 *  close is bare (avoids the WebSocket close-code validity constraints). */
+	#transportClose() {
+		try {
+			this.#wss?.close();
+		} catch {}
+	}
+
+	/** APPLICATION_CLOSE (0x1d): a graceful, app-initiated close the peer surfaces
+	 *  by *fulfilling* its `closed`. Pairs with the {@link #close} transition. */
+	#sendApplicationClose(code: number, reason: string) {
+		this.#sendPriorityFrame({ type: "application_close", code: VarInt.from(code), reason });
+		// Give the queued frame a moment to flush before tearing down the socket.
+		// Must run *before* the terminal transition, which closes the scheduler to
+		// new control frames.
+		setTimeout(() => {
+			this.#transportClose();
+		}, 100);
+	}
+
+	/** CONNECTION_CLOSE (0x1c): a protocol violation or transport error we detected,
+	 *  which the peer surfaces by *rejecting* its `closed`. Pairs with the
+	 *  {@link #abort} transition. */
+	#sendConnectionClose(code: number, reason: string) {
+		this.#sendPriorityFrame({ type: "connection_close", code: VarInt.from(code), reason });
+		// Flush the queued frame before tearing down the socket (see above).
+		setTimeout(() => {
+			this.#transportClose();
+		}, 100);
+	}
+
+	/** Close the session with an optional application code and reason. */
 	close(info?: { closeCode?: number; reason?: string }) {
 		if (this.#closed) return;
-
 		const code = info?.closeCode ?? 0;
 		const reason = info?.reason ?? "";
-
-		this.#sendPriorityFrame({
-			type: "connection_close",
-			code: VarInt.from(code),
-			reason,
-		});
-
-		setTimeout(() => {
-			this.#ws.close();
-		}, 100);
-
+		this.#sendApplicationClose(code, reason);
 		this.#close(code, reason);
 	}
 
-	get congestionControl(): string {
+	/** Resize the send-buffer high-water mark (bytes) used for write
+	 *  backpressure. A QMux extension beyond the standard `WebTransport` API:
+	 *  set this to roughly the bandwidth-delay product (RTT × estimated
+	 *  throughput) to keep the pipe full while leaving as much queued data as
+	 *  possible reprioritizable by the send scheduler.
+	 *
+	 *  No-op when a native `WebSocketStream` is in use (it sizes its own send
+	 *  buffer); effective with the `@moq/web-socket-stream` ponyfill fallback. */
+	setSendBufferSize(bytes: number) {
+		this.#sendBufferSize = Math.max(1, Math.floor(bytes));
+		this.#wss?.setHighWaterMark?.(this.#sendBufferSize);
+	}
+
+	/** Reports the default congestion control mode. */
+	get congestionControl(): WebTransportCongestionControl {
 		return "default";
+	}
+
+	/** `"pending"` until ready, then `"reliable-only"`: TCP and WebSocket deliver even DATAGRAM frames reliably. */
+	get reliability(): ReliabilityMode {
+		return this.#opened ? "reliable-only" : "pending";
+	}
+
+	/** Waits while connecting. QMux measures no transport counters, so only the required `datagrams` is present. */
+	async getStats(): Promise<ConnectionStats> {
+		await this.ready.catch(() => {});
+		if (this.#failed) throw new DOMException("session failed", "InvalidStateError");
+		return { datagrams: {} };
 	}
 }

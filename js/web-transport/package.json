@@ -1,6 +1,6 @@
 {
 	"name": "@moq/web-transport",
-	"version": "0.1.2",
+	"version": "0.2.2",
 	"description": "WebTransport polyfill for Node.js via QUIC/HTTP3",
 	"type": "module",
 	"license": "(MIT OR Apache-2.0)",
@@ -16,31 +16,40 @@
 		]
 	},
 	"exports": {
-		".": "./src/index.ts"
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		}
 	},
-	"types": "./src/index.ts",
+	"types": "./dist/index.d.ts",
 	"files": [
+		"./dist",
 		"./src",
 		"napi.cjs",
-		"napi.d.cts",
-		"*.node"
+		"napi.d.cts"
 	],
 	"scripts": {
-		"build": "napi build --platform --release --manifest-path ../../rs/web-transport-node/Cargo.toml --output-dir . --js napi.cjs --dts napi.d.cts",
-		"check": "tsc --noEmit",
-		"release": "bun scripts/release.ts"
+		"build": "bun run build:native && bun run build:js",
+		"check": "tsc --project tsconfig.tests.json --noEmit",
+		"test": "cargo build -p web-transport-node --example session-peer && bun test tests",
+		"test:runtime": "bun scripts/test-runtime.ts",
+		"release": "bun scripts/release.ts",
+		"build:native": "napi build --platform --release --manifest-path ../../rs/web-transport-node/Cargo.toml --output-dir . --js napi.cjs --dts napi.d.cts && biome check --write napi.cjs napi.d.cts",
+		"build:js": "tsc",
+		"prepack": "bun run build:js"
 	},
 	"devDependencies": {
 		"@napi-rs/cli": "^3",
-		"typescript": "^5.9.2",
-		"@types/node": "^24.3.0"
+		"@types/bun": "^1.5.0",
+		"@types/node": "^26.6.12",
+		"typescript": "7.1.2"
 	},
 	"optionalDependencies": {
-		"@moq/web-transport-darwin-x64": "0.1.2",
-		"@moq/web-transport-darwin-arm64": "0.1.2",
-		"@moq/web-transport-win32-x64-msvc": "0.1.2",
-		"@moq/web-transport-linux-x64-gnu": "0.1.2",
-		"@moq/web-transport-linux-arm64-gnu": "0.1.2"
+		"@moq/web-transport-darwin-x64": "0.2.2",
+		"@moq/web-transport-darwin-arm64": "0.2.2",
+		"@moq/web-transport-win32-x64-msvc": "0.2.2",
+		"@moq/web-transport-linux-x64-gnu": "0.2.2",
+		"@moq/web-transport-linux-arm64-gnu": "0.2.2"
 	},
 	"keywords": [
 		"webtransport",

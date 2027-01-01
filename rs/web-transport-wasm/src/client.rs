@@ -1,5 +1,6 @@
-use js_sys::Uint8Array;
+use js_sys::{Array, Reflect, Uint8Array};
 use url::Url;
+use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{WebTransport, WebTransportHash, WebTransportOptions};
 
@@ -14,6 +15,7 @@ pub struct ClientBuilder {
 }
 
 impl ClientBuilder {
+    /// Start with the browser's default WebTransport options.
     pub fn new() -> Self {
         Self::default()
     }
@@ -37,6 +39,25 @@ impl ClientBuilder {
         self
     }
 
+    /// Advertise the application protocols (subprotocols) offered for negotiation.
+    ///
+    /// The server selects one of these, available afterwards via [`Session::protocol`].
+    pub fn with_protocols<I, S>(self, protocols: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let array = Array::new();
+        for protocol in protocols {
+            array.push(&JsValue::from_str(protocol.as_ref()));
+        }
+
+        // web-sys 0.3 has no binding for `WebTransportOptions.protocols`, so set it via Reflect.
+        // This mirrors how `Session` reads the negotiated `protocol` field.
+        let _ = Reflect::set(&self.options, &JsValue::from_str("protocols"), &array);
+        self
+    }
+
     /// Supply sha256 hashes for accepted certificates, instead of using a root CA
     pub fn with_server_certificate_hashes(self, hashes: Vec<Vec<u8>>) -> Client {
         let hashes: Vec<WebTransportHash> = hashes
@@ -57,6 +78,7 @@ impl ClientBuilder {
         }
     }
 
+    /// Verify the server certificate with the browser's trust store.
     pub fn with_system_roots(self) -> Client {
         Client {
             options: self.options,

@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/web-transport"
 license = "MIT OR Apache-2.0"
 
-version = "0.1.1"
+version = "0.6.0"
 edition = "2021"
 
 keywords = ["quic", "http3", "webtransport"]
@@ -15,26 +15,30 @@ categories = ["network-programming", "web-programming"]
 all-features = true
 
 [features]
-default = ["aws-lc-rs"]
-aws-lc-rs = ["noq/aws-lc-rs", "rustls/aws-lc-rs"]
-ring = ["noq/ring", "rustls/ring"]
+# Unlocks `noq::TransportConfig::qlog_*`, which this crate re-exports but cannot
+# enable on a caller's behalf.
+qlog = ["noq/qlog"]
 
 [dependencies]
+anyhow = { workspace = true }
 bytes = "1"
 futures = "0.3"
 http = "1"
-noq = { version = "=1.0.0-rc.0", default-features = false, features = [
+kio = { workspace = true }
+noq = { version = "1.4", default-features = false, features = [
     "tracing-log",
-    "platform-verifier",
     "runtime-tokio",
     "rustls",
     "bloom",
 ] }
+rind = { version = "0.5", default-features = false }
+rind-rustls = "0.23.5"
 rustls = { version = "0.23", default-features = false, features = [
     "logging",
     "std",
 ] }
-rustls-native-certs = "0.8"
+rustls-platform-verifier = "0.7"
+socket2 = "0.6"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = [
     "io-util",
@@ -46,9 +50,20 @@ url = "2"
 web-transport-proto = { workspace = true }
 web-transport-trait = { workspace = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+# Must be the `jni` version rustls-platform-verifier uses, so both see one VM
+# singleton; see `src/android.rs`.
+jni = { version = "0.22", default-features = false }
+
 [dev-dependencies]
-anyhow = "1"
+# Independent peer and reference implementation for the crypto tests.
+aws-lc-rs = "1"
 clap = { version = "4", features = ["derive"] }
-rustls-pemfile = "2"
-tokio = { version = "1", features = ["full"] }
+noq = { version = "1.4", default-features = false, features = ["aws-lc-rs"] }
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+tokio = { version = "1", features = ["full", "test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[lints]
+workspace = true

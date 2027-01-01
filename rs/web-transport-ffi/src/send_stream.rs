@@ -1,8 +1,6 @@
 //! Outgoing WebTransport stream wrapped for UniFFI.
 //!
-//! Mirrors `rs/web-transport-python/src/send_stream.rs` — the cancellable
-//! write pattern is preserved so `reset()` can interrupt an in-flight
-//! `write()`/`finish()` and send RESET_STREAM.
+//! Resetting the stream interrupts an in-flight write and sends RESET_STREAM.
 
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -10,9 +8,10 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{map_session_error, map_write_error, WebTransportError};
+use crate::error::{map_write_error, WebTransportError};
 use crate::ffi::{spawn_abortable, RUNTIME};
 
+/// The writable direction of a WebTransport stream.
 #[derive(uniffi::Object)]
 pub struct SendStream {
     inner: Arc<Mutex<web_transport_quinn::SendStream>>,
@@ -23,7 +22,7 @@ pub struct SendStream {
 }
 
 impl SendStream {
-    pub fn new(stream: web_transport_quinn::SendStream) -> Arc<Self> {
+    pub(crate) fn new(stream: web_transport_quinn::SendStream) -> Arc<Self> {
         let priority = stream.priority().unwrap_or(0);
         Arc::new(Self {
             inner: Arc::new(Mutex::new(stream)),
@@ -125,8 +124,10 @@ impl SendStream {
     /// Returns the peer's STOP_SENDING error code, or `None` if the stream
     /// was finished cleanly.
     pub async fn wait_closed(&self) -> Result<Option<u32>, WebTransportError> {
-        self.cancellable(|guard| async move { guard.stopped().await.map_err(map_session_error) })
-            .await
+        self.cancellable(|guard| async move {
+            guard.stopped().await.map_err(|e| map_write_error(e.into()))
+        })
+        .await
     }
 
     /// Stream scheduling priority (higher = sent first).
@@ -134,6 +135,7 @@ impl SendStream {
         self.priority.load(Ordering::Relaxed)
     }
 
+    /// Set the scheduling priority. Higher values take precedence.
     pub fn set_priority(&self, value: i32) {
         self.priority.store(value, Ordering::Relaxed);
         if let Ok(g) = self.inner.try_lock() {

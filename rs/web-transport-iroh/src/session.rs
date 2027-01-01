@@ -1,19 +1,21 @@
 use std::{
     fmt,
-    future::{Future, poll_fn},
+    future::Future,
     io::Cursor,
     ops::Deref,
     pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll, ready},
+    sync::Arc,
+    task::{Context, Poll},
 };
 
 use bytes::{Bytes, BytesMut};
 use iroh::endpoint::{self, Connection, PathStats};
+use kio::{Bridge, Waiter};
 use n0_future::{
     FuturesUnordered,
     stream::{Stream, StreamExt},
 };
+use tokio::{sync::watch, task::AbortHandle};
 use web_transport_proto::{ConnectRequest, ConnectResponse, Frame, StreamUni, VarInt};
 
 use crate::{
@@ -29,19 +31,57 @@ use crate::{
 ///
 /// Deref is used to expose non-overloaded methods on [`iroh::endpoint::Connection`].
 /// These should be safe to use with WebTransport, but file a PR if you find one that isn't.
+///
+/// Clones share ownership of the session. Dropping the last one closes the connection
+/// immediately with code 0, even if streams or [`Connection`] handles remain, for
+/// [`Session::raw`] too. Call [`close`](Self::close) first to choose the code and reason.
 #[derive(Clone)]
 pub struct Session {
     conn: Connection,
+    // Declared before `h3`, so the close precedes the end of our control stream.
+    _owner: Arc<SessionOwner>,
     h3: Option<H3SessionState>,
 }
 
+/// Closes the connection with the last [`Session`]. Background tasks and streams never hold it.
+struct SessionOwner {
+    conn: Connection,
+    // The task reading the peer's CONNECT and control streams, unless the session is raw.
+    reader: Option<AbortHandle>,
+}
+
+impl Drop for SessionOwner {
+    fn drop(&mut self) {
+        // A close would replace the reason streams report for a connection that already ended.
+        if self.conn.close_reason().is_none() {
+            let code = crate::error::encode_stream_code(0, self.reader.is_none());
+            self.conn.close(code, b"");
+        }
+        if let Some(reader) = &self.reader {
+            reader.abort();
+        }
+    }
+}
+
 impl Session {
-    /// Create a new session from a raw QUIC connection and a URL.
+    /// Create a new session from a raw QUIC connection.
     ///
-    /// This is used to pretend like a QUIC connection is a WebTransport session.
-    /// It's a hack, but it makes it much easier to support WebTransport and raw QUIC simultaneously.
+    /// This is used to pretend like a QUIC connection is a WebTransport session,
+    /// making it easier to support WebTransport and raw QUIC simultaneously.
+    ///
+    /// There is no HTTP/3 exchange, so [`Self::request`] and [`Self::response`] both
+    /// return `None`. [`Self::protocol`] reports the ALPN negotiated by the QUIC
+    /// handshake instead.
     pub fn raw(conn: Connection) -> Self {
-        Self { conn, h3: None }
+        let owner = SessionOwner {
+            conn: conn.clone(),
+            reader: None,
+        };
+        Self {
+            conn,
+            _owner: Arc::new(owner),
+            h3: None,
+        }
     }
 
     /// Connect using an established QUIC connection if you want to create the connection yourself.
@@ -56,7 +96,7 @@ impl Session {
         let settings = Settings::connect(&conn).await?;
 
         // Send the HTTP/3 CONNECT request.
-        let connect = Connected::open(&conn, request).await?;
+        let connect = Connected::open(&conn, request.with_peer_settings(&settings.peer)).await?;
 
         // Return the resulting session with a reference to the control/connect streams.
         // If either stream is closed, then the session will be closed, so we need to keep them around.
@@ -67,18 +107,71 @@ impl Session {
 
     /// Creates a session from pre-established HTTP/3 handshake components.
     pub fn new_h3(conn: Connection, settings: Settings, mut connect: Connected) -> Self {
-        let h3 = H3SessionState::connect(conn.clone(), settings, &connect);
-        let this = Session { conn, h3: Some(h3) };
-        // Run a background task to check if the connect stream is closed.
-        let this2 = this.clone();
-        tokio::spawn(async move {
-            let (code, reason) = connect.run_closed().await;
-            if this2.conn().close_reason().is_none() {
-                // TODO We shouldn't be closing the QUIC connection with the same error.
-                this2.close(code, reason.as_bytes());
+        // The sender lives in the task below, so `closed` can wait for it to finish.
+        let (peer_close, peer_close_rx) = watch::channel(None);
+        let h3 = H3SessionState::connect(conn.clone(), settings.send, &connect, peer_close_rx);
+
+        // Run a background task to check if the connect stream is closed. It holds the
+        // connection but never the session, whose last drop ends it.
+        let task_conn = conn.clone();
+        let read_connect = async move {
+            let closed = connect.run_closed().await;
+            let close_reason = task_conn.close_reason();
+            // A peer may close the connection right after its capsule, so record the
+            // capsule even then; only an earlier local close wins over it.
+            if let Ok(Some((code, reason))) = &closed
+                && !matches!(close_reason, Some(endpoint::ConnectionError::LocallyClosed))
+            {
+                let err = WebTransportError::Closed {
+                    code: *code,
+                    reason: reason.clone(),
+                };
+                peer_close.send_replace(Some(err.into()));
             }
+            // A connection that is already closed has its own reason.
+            if close_reason.is_some() {
+                return;
+            }
+            let (code, reason) = match closed {
+                Ok(Some(close)) => close,
+                Ok(None) => {
+                    peer_close.send_replace(Some(
+                        WebTransportError::Closed {
+                            code: 0,
+                            reason: String::new(),
+                        }
+                        .into(),
+                    ));
+                    (0, String::new())
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "failed to read capsule");
+                    peer_close.send_replace(Some(
+                        WebTransportError::CapsuleError(format!("{:#}", anyhow::Error::new(err)))
+                            .into(),
+                    ));
+                    task_conn.close(0x10eu32.into(), b"invalid CONNECT capsule stream");
+                    return;
+                }
+            };
+            // TODO We shouldn't be closing the QUIC connection with the same error.
+            let code = crate::error::encode_stream_code(code, false);
+            task_conn.close(code, reason.as_bytes());
+        };
+        // Every end of `read_connect` leaves the connection closed, which ends the discard too.
+        let reader = tokio::spawn(async move {
+            tokio::join!(read_connect, discard(settings.recv));
         });
-        this
+
+        let owner = SessionOwner {
+            conn: conn.clone(),
+            reader: Some(reader.abort_handle()),
+        };
+        Self {
+            conn,
+            _owner: Arc::new(owner),
+            h3: Some(h3),
+        }
     }
 
     /// Returns the underlying QUIC connection.
@@ -96,15 +189,29 @@ impl Session {
         self.h3.as_ref().map(|s| &s.response)
     }
 
+    /// Returns the application protocol negotiated for this session.
+    ///
+    /// For an HTTP/3 session this is the subprotocol the server selected via
+    /// `WT-Protocol`; for a raw QUIC session it is the negotiated ALPN.
+    /// Returns `None` if neither was negotiated or the ALPN is not valid UTF-8.
+    pub fn protocol(&self) -> Option<&str> {
+        match self.h3.as_ref() {
+            None => std::str::from_utf8(self.conn.alpn()).ok(),
+            Some(h3) => h3.response.protocol.as_deref(),
+        }
+    }
+
     /// Accept a new unidirectional stream. See [`iroh::endpoint::Connection::accept_uni`].
     pub async fn accept_uni(&self) -> Result<RecvStream, SessionError> {
         if let Some(h3) = &self.h3 {
-            poll_fn(|cx| h3.accept.lock().unwrap().poll_accept_uni(cx)).await
+            // `kio::wait` owns the waiter, so dropping this future — a `timeout` that
+            // expires, say — also drops its registration in `H3SessionAccept`.
+            kio::wait(|waiter| h3.accept.poll_accept_uni(waiter)).await
         } else {
             self.conn
                 .accept_uni()
                 .await
-                .map(RecvStream::new)
+                .map(|recv| RecvStream::new(recv, true))
                 .map_err(Into::into)
         }
     }
@@ -112,12 +219,12 @@ impl Session {
     /// Accept a new bidirectional stream. See [`iroh::endpoint::Connection::accept_bi`].
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream), SessionError> {
         if let Some(h3) = &self.h3 {
-            poll_fn(|cx| h3.accept.lock().unwrap().poll_accept_bi(cx)).await
+            kio::wait(|waiter| h3.accept.poll_accept_bi(waiter)).await
         } else {
             self.conn
                 .accept_bi()
                 .await
-                .map(|(send, recv)| (SendStream::new(send), RecvStream::new(recv)))
+                .map(|(send, recv)| (SendStream::new(send, true), RecvStream::new(recv, true)))
                 .map_err(Into::into)
         }
     }
@@ -130,7 +237,7 @@ impl Session {
             write_full_with_max_prio(&mut send, &h3.header_uni).await?;
         }
 
-        Ok(SendStream::new(send))
+        Ok(SendStream::new(send, self.h3.is_none()))
     }
 
     /// Open a new bidirectional stream. See [`iroh::endpoint::Connection::open_bi`].
@@ -141,7 +248,8 @@ impl Session {
             write_full_with_max_prio(&mut send, &h3.header_bi).await?;
         }
 
-        Ok((SendStream::new(send), RecvStream::new(recv)))
+        let raw = self.h3.is_none();
+        Ok((SendStream::new(send, raw), RecvStream::new(recv, raw)))
     }
 
     /// Asynchronously receives an application datagram from the remote peer.
@@ -199,12 +307,9 @@ impl Session {
     }
 
     /// Computes the maximum size of datagrams that may be passed to
-    /// [`send_datagram`](Self::send_datagram).
+    /// [`send_datagram`](Self::send_datagram), or 0 when the peer does not accept datagrams.
     pub fn max_datagram_size(&self) -> usize {
-        let mtu = self
-            .conn
-            .max_datagram_size()
-            .expect("datagram support is required");
+        let mtu = self.conn.max_datagram_size().unwrap_or(0);
         if let Some(h3) = self.h3.as_ref() {
             mtu.saturating_sub(h3.header_datagram.len())
         } else {
@@ -226,13 +331,42 @@ impl Session {
     }
 
     /// Wait until the session is closed, returning the error. See [`iroh::endpoint::Connection::closed`].
+    ///
+    /// A peer's `CloseWebTransportSession` capsule, or a clean CONNECT FIN without a
+    /// capsule, is reported as [`WebTransportError::Closed`]. Malformed capsule data
+    /// returns [`WebTransportError::CapsuleError`].
     pub async fn closed(&self) -> SessionError {
-        self.conn.closed().await.into()
+        let err = self.conn.closed().await;
+        if let Some(h3) = &self.h3 {
+            // The CONNECT stream may still hold the peer's capsule; its reader ends
+            // promptly once the connection is closed.
+            let mut peer_close = h3.peer_close.clone();
+            while peer_close.changed().await.is_ok() {}
+        }
+        self.peer_close().unwrap_or_else(|| err.into())
     }
 
     /// Return why the session was closed, or None if it's not closed. See [`iroh::endpoint::Connection::close_reason`].
     pub fn close_reason(&self) -> Option<SessionError> {
-        self.conn.close_reason().map(Into::into)
+        let err = self.conn.close_reason()?;
+        let Some(h3) = &self.h3 else {
+            return Some(err.into());
+        };
+        // Checked before reading, so a finished reader's value is final.
+        let finished = h3.peer_close.has_changed().is_err();
+        if let Some(peer_close) = h3.peer_close.borrow().clone() {
+            return Some(peer_close);
+        }
+        // A remote close is unsettled until the CONNECT stream reader finishes, since it
+        // may still hold the peer's capsule. A local close wins over the capsule.
+        if !finished && !matches!(err, endpoint::ConnectionError::LocallyClosed) {
+            return None;
+        }
+        Some(err.into())
+    }
+
+    fn peer_close(&self) -> Option<SessionError> {
+        self.h3.as_ref()?.peer_close.borrow().clone()
     }
 }
 
@@ -285,11 +419,14 @@ struct H3SessionState {
     header_bi: Vec<u8>,
     header_datagram: Vec<u8>,
 
-    // Keep a reference to the settings and connect stream to avoid closing them until dropped.
-    #[allow(unused)]
-    settings: Arc<Settings>,
-    // The accept logic is stateful, so use an Arc<Mutex> to share it.
-    accept: Arc<Mutex<H3SessionAccept>>,
+    // Held only so our control stream stays open until dropped.
+    _control: Arc<endpoint::SendStream>,
+
+    accept: Arc<H3SessionAccept>,
+
+    // The peer's CloseWebTransportSession capsule. Our connection close echoes it, but
+    // that would report the close as local, without the code or reason.
+    peer_close: watch::Receiver<Option<SessionError>>,
 
     // The request sent by the client.
     request: ConnectRequest,
@@ -307,7 +444,12 @@ impl fmt::Debug for H3SessionState {
 }
 
 impl H3SessionState {
-    fn connect(conn: Connection, settings: Settings, connect: &Connected) -> Self {
+    fn connect(
+        conn: Connection,
+        control: endpoint::SendStream,
+        connect: &Connected,
+        peer_close: watch::Receiver<Option<SessionError>>,
+    ) -> Self {
         // The session ID is the stream ID of the CONNECT request.
         let session_id = connect.session_id();
 
@@ -323,15 +465,15 @@ impl H3SessionState {
         let mut header_datagram = Vec::new();
         session_id.encode(&mut header_datagram);
 
-        // Accept logic is stateful, so use an Arc<Mutex> to share it.
         let accept = H3SessionAccept::new(conn, session_id);
         Self {
             session_id,
             header_uni,
             header_bi,
             header_datagram,
-            settings: Arc::new(settings),
-            accept: Arc::new(Mutex::new(accept)),
+            _control: Arc::new(control),
+            accept: Arc::new(accept),
+            peer_close,
             request: connect.request.clone(),
             response: connect.response.clone(),
         }
@@ -342,30 +484,45 @@ impl H3SessionState {
 type AcceptUni = dyn Stream<Item = Result<endpoint::RecvStream, endpoint::ConnectionError>> + Send;
 type AcceptBi = dyn Stream<Item = Result<(endpoint::SendStream, endpoint::RecvStream), endpoint::ConnectionError>>
     + Send;
-type PendingUni =
-    dyn Future<Output = Result<(StreamUni, endpoint::RecvStream), SessionError>> + Send;
+type PendingUni = dyn Future<Output = Result<Option<endpoint::RecvStream>, SessionError>> + Send;
 type PendingBi = dyn Future<Output = Result<Option<(endpoint::SendStream, endpoint::RecvStream)>, SessionError>>
     + Send;
 
-// Logic just for accepting streams, which is annoying because of the stream header.
+// Bridge registers each caller before polling and defers inline wakes until unlock.
+// A stream or an error also lets the other callers retry, even without a driver wake.
+fn poll_accept<S, T>(
+    bridge: &Bridge<S>,
+    waiter: &Waiter,
+    poll: impl FnOnce(&mut S, &mut Context<'_>) -> Poll<T>,
+) -> Poll<T> {
+    bridge.poll(waiter, |state, cx| {
+        let result = poll(state, cx);
+        if result.is_ready() {
+            cx.waker().wake_by_ref();
+        }
+        result
+    })
+}
+
+// Decode headers concurrently so one stalled stream cannot block later arrivals.
 struct H3SessionAccept {
     session_id: VarInt,
+    uni: Bridge<Uni>,
+    bi: Bridge<Bi>,
+}
 
-    // We also need to keep a reference to the qpack streams if the endpoint (incorrectly) creates them.
-    // Again, this is just so they don't get closed until we drop the session.
-    qpack_encoder: Option<endpoint::RecvStream>,
-    qpack_decoder: Option<endpoint::RecvStream>,
+struct Uni {
+    incoming: Pin<Box<AcceptUni>>,
+    pending: FuturesUnordered<Pin<Box<PendingUni>>>,
+}
 
-    accept_uni: Pin<Box<AcceptUni>>,
-    accept_bi: Pin<Box<AcceptBi>>,
-
-    // Keep track of work being done to read/write the WebTransport stream header.
-    pending_uni: FuturesUnordered<Pin<Box<PendingUni>>>,
-    pending_bi: FuturesUnordered<Pin<Box<PendingBi>>>,
+struct Bi {
+    incoming: Pin<Box<AcceptBi>>,
+    pending: FuturesUnordered<Pin<Box<PendingBi>>>,
 }
 
 impl H3SessionAccept {
-    pub(crate) fn new(conn: Connection, session_id: VarInt) -> Self {
+    fn new(conn: Connection, session_id: VarInt) -> Self {
         // Create a stream that just outputs new streams, so it's easy to call from poll.
         let accept_uni = Box::pin(n0_future::stream::unfold(conn.clone(), |conn| async {
             Some((conn.accept_uni().await, conn))
@@ -378,126 +535,126 @@ impl H3SessionAccept {
         Self {
             session_id,
 
-            qpack_decoder: None,
-            qpack_encoder: None,
-
-            accept_uni,
-            accept_bi,
-
-            pending_uni: FuturesUnordered::new(),
-            pending_bi: FuturesUnordered::new(),
+            uni: Bridge::new(Uni {
+                incoming: accept_uni,
+                pending: FuturesUnordered::new(),
+            }),
+            bi: Bridge::new(Bi {
+                incoming: accept_bi,
+                pending: FuturesUnordered::new(),
+            }),
         }
     }
 
-    // This is poll-based because we accept and decode streams in parallel.
-    // In async land I would use tokio::JoinSet, but that requires a runtime.
-    // It's better to use FuturesUnordered instead because it's agnostic.
-    pub fn poll_accept_uni(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<RecvStream, SessionError>> {
-        loop {
-            // Accept any new streams.
-            if let Poll::Ready(Some(res)) = self.accept_uni.poll_next(cx) {
-                // Start decoding the header and add the future to the list of pending streams.
-                let recv = res?;
-                let pending = Self::decode_uni(recv, self.session_id);
-                self.pending_uni.push(Box::pin(pending));
+    fn poll_accept_uni(&self, waiter: &Waiter) -> Poll<Result<RecvStream, SessionError>> {
+        poll_accept(&self.uni, waiter, |state, cx| {
+            loop {
+                // Accept any new streams.
+                if let Poll::Ready(Some(res)) = state.incoming.poll_next(cx) {
+                    // Start decoding the header and add the future to the list of pending streams.
+                    let recv = match res {
+                        Ok(recv) => recv,
+                        Err(e) => {
+                            return Poll::Ready(Err(e.into()));
+                        }
+                    };
+                    let pending = Self::decode_uni(recv, self.session_id);
+                    state.pending.push(Box::pin(pending));
 
-                continue;
-            }
-
-            // Poll the list of pending streams.
-            let (typ, recv) = match ready!(self.pending_uni.poll_next(cx)) {
-                Some(Ok(res)) => res,
-                Some(Err(err)) => {
-                    // Ignore the error, the stream was probably reset early.
-                    tracing::warn!("failed to decode unidirectional stream: {err:?}");
                     continue;
                 }
-                None => return Poll::Pending,
-            };
 
-            // Decide if we keep looping based on the type.
-            match typ {
-                StreamUni::WEBTRANSPORT => {
-                    let recv = RecvStream::new(recv);
+                // Poll the list of pending streams.
+                let res = match state.pending.poll_next(cx) {
+                    Poll::Ready(Some(Ok(res))) => res,
+                    Poll::Ready(Some(Err(err))) => {
+                        log_header_error(err, "unidirectional");
+                        continue;
+                    }
+                    Poll::Ready(None) | Poll::Pending => return Poll::Pending,
+                };
+
+                if let Some(recv) = res {
+                    let recv = RecvStream::new(recv, false);
                     return Poll::Ready(Ok(recv));
                 }
-                StreamUni::QPACK_DECODER => {
-                    self.qpack_decoder = Some(recv);
-                }
-                StreamUni::QPACK_ENCODER => {
-                    self.qpack_encoder = Some(recv);
-                }
-                _ => {
-                    // ignore unknown streams
-                    tracing::debug!("ignoring unknown unidirectional stream: {typ:?}");
-                }
+
+                // Keep looping if it's a stream we want to ignore.
             }
-        }
+        })
     }
 
-    // Reads the stream header, returning the stream type.
+    // Reads the stream header, returning Some if it's a WebTransport stream. The peer's QPACK
+    // streams are discarded until they end, so they stay pending for the session's life.
     async fn decode_uni(
         mut recv: endpoint::RecvStream,
         expected_session: VarInt,
-    ) -> Result<(StreamUni, endpoint::RecvStream), SessionError> {
+    ) -> Result<Option<endpoint::RecvStream>, SessionError> {
         // Read the VarInt at the start of the stream.
-        let typ = VarInt::read(&mut recv)
-            .await
-            .map_err(|_| WebTransportError::UnknownSession)?;
-        let typ = StreamUni(typ);
+        let typ = StreamUni(read_varint(&mut recv).await?);
 
-        if typ == StreamUni::WEBTRANSPORT {
-            // Read the session_id and validate it
-            let session_id = VarInt::read(&mut recv)
-                .await
-                .map_err(|_| WebTransportError::UnknownSession)?;
-            if session_id != expected_session {
-                return Err(WebTransportError::UnknownSession.into());
+        match typ {
+            StreamUni::WEBTRANSPORT => {}
+            StreamUni::QPACK_ENCODER | StreamUni::QPACK_DECODER => {
+                discard(recv).await;
+                return Ok(None);
+            }
+            _ => {
+                tracing::debug!("ignoring unknown unidirectional stream: {typ:?}");
+                return Ok(None);
             }
         }
 
-        // We need to keep a reference to the qpack streams if the endpoint (incorrectly) creates them, so return everything.
-        Ok((typ, recv))
+        // Read the session ID and validate it.
+        let session_id = read_varint(&mut recv).await?;
+        if session_id != expected_session {
+            return Err(WebTransportError::UnknownSession.into());
+        }
+
+        Ok(Some(recv))
     }
 
-    pub fn poll_accept_bi(
-        &mut self,
-        cx: &mut Context<'_>,
+    fn poll_accept_bi(
+        &self,
+        waiter: &Waiter,
     ) -> Poll<Result<(SendStream, RecvStream), SessionError>> {
-        loop {
-            // Accept any new streams.
-            if let Poll::Ready(Some(res)) = self.accept_bi.poll_next(cx) {
-                // Start decoding the header and add the future to the list of pending streams.
-                let (send, recv) = res?;
-                let pending = Self::decode_bi(send, recv, self.session_id);
-                self.pending_bi.push(Box::pin(pending));
+        poll_accept(&self.bi, waiter, |state, cx| {
+            loop {
+                // Accept any new streams.
+                if let Poll::Ready(Some(res)) = state.incoming.poll_next(cx) {
+                    // Start decoding the header and add the future to the list of pending streams.
+                    let (send, recv) = match res {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            return Poll::Ready(Err(e.into()));
+                        }
+                    };
+                    let pending = Self::decode_bi(send, recv, self.session_id);
+                    state.pending.push(Box::pin(pending));
 
-                continue;
-            }
-
-            // Poll the list of pending streams.
-            let res = match ready!(self.pending_bi.poll_next(cx)) {
-                Some(Ok(res)) => res,
-                Some(Err(err)) => {
-                    // Ignore the error, the stream was probably reset early.
-                    tracing::warn!("failed to decode bidirectional stream: {err:?}");
                     continue;
                 }
-                None => return Poll::Pending,
-            };
 
-            if let Some((send, recv)) = res {
-                // Wrap the streams in our own types for correct error codes.
-                let send = SendStream::new(send);
-                let recv = RecvStream::new(recv);
-                return Poll::Ready(Ok((send, recv)));
+                // Poll the list of pending streams.
+                let res = match state.pending.poll_next(cx) {
+                    Poll::Ready(Some(Ok(res))) => res,
+                    Poll::Ready(Some(Err(err))) => {
+                        log_header_error(err, "bidirectional");
+                        continue;
+                    }
+                    Poll::Ready(None) | Poll::Pending => return Poll::Pending,
+                };
+
+                if let Some((send, recv)) = res {
+                    // Wrap the streams in our own types for correct error codes.
+                    let send = SendStream::new(send, false);
+                    let recv = RecvStream::new(recv, false);
+                    return Poll::Ready(Ok((send, recv)));
+                }
+
+                // Keep looping if it's a stream we want to ignore.
             }
-
-            // Keep looping if it's a stream we want to ignore.
-        }
+        })
     }
 
     // Reads the stream header, returning Some if it's a WebTransport stream.
@@ -506,23 +663,54 @@ impl H3SessionAccept {
         mut recv: endpoint::RecvStream,
         expected_session: VarInt,
     ) -> Result<Option<(endpoint::SendStream, endpoint::RecvStream)>, SessionError> {
-        let typ = VarInt::read(&mut recv)
-            .await
-            .map_err(|_| WebTransportError::UnknownSession)?;
+        let typ = read_varint(&mut recv).await?;
         if Frame(typ) != Frame::WEBTRANSPORT {
             tracing::debug!("ignoring unknown bidirectional stream: {typ:?}");
             return Ok(None);
         }
 
         // Read the session ID and validate it.
-        let session_id = VarInt::read(&mut recv)
-            .await
-            .map_err(|_| WebTransportError::UnknownSession)?;
+        let session_id = read_varint(&mut recv).await?;
         if session_id != expected_session {
             return Err(WebTransportError::UnknownSession.into());
         }
 
         Ok(Some((send, recv)))
+    }
+}
+
+// Read a critical HTTP/3 stream to its end, discarding it. We advertise no QPACK dynamic table
+// and act on no control frame after SETTINGS, but dropping the stream would send STOP_SENDING,
+// which the peer must treat as a connection error, and leaving it unread would hold a whole
+// receive window of the peer's data for the life of the session.
+async fn discard(mut recv: endpoint::RecvStream) {
+    while let Ok(Some(_)) = recv.read_chunk(usize::MAX).await {}
+}
+
+// Read a stream header VarInt, keeping the read's real cause. `VarInt::read` reports any
+// failure as a truncation, which would hide a stream the peer reset before its header
+// arrived.
+async fn read_varint(recv: &mut endpoint::RecvStream) -> Result<VarInt, WebTransportError> {
+    let mut buf = [0u8; 8];
+    recv.read_exact(&mut buf[..1]).await?;
+
+    // The first two bits encode the length.
+    let size = 1 << (buf[0] >> 6);
+    recv.read_exact(&mut buf[1..size]).await?;
+
+    Ok(VarInt::decode(&mut &buf[..size]).expect("a complete varint"))
+}
+
+// Without reliable reset, a stream the peer resets early loses its header with it, which
+// is routine for some applications. Anything else is a misbehaving peer.
+fn log_header_error(err: SessionError, direction: &'static str) {
+    match err {
+        SessionError::WebTransportError(WebTransportError::ReadError(
+            endpoint::ReadExactError::ReadError(
+                endpoint::ReadError::Reset(_) | endpoint::ReadError::ConnectionLost(_),
+            ),
+        )) => tracing::debug!(?err, direction, "stream closed before its header"),
+        _ => tracing::warn!(?err, direction, "failed to decode stream header"),
     }
 }
 
@@ -568,10 +756,7 @@ impl web_transport_trait::Session for Session {
     }
 
     fn protocol(&self) -> Option<&str> {
-        match self.h3.as_ref() {
-            None => std::str::from_utf8(self.conn.alpn()).ok(),
-            Some(h3) => h3.response.protocol.as_deref(),
-        }
+        Self::protocol(self)
     }
 
     fn stats(&self) -> impl web_transport_trait::Stats {
@@ -588,6 +773,7 @@ impl web_transport_trait::Session for Session {
     }
 }
 
+/// A snapshot of transport statistics for the session.
 pub struct SessionStats {
     stats: iroh::endpoint::ConnectionStats,
     selected_path_stats: Option<PathStats>,
@@ -632,3 +818,325 @@ impl web_transport_trait::Stats for SessionStats {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
+    use iroh::{Endpoint, endpoint::QuicTransportConfig};
+
+    use super::*;
+
+    const ALPN: &[u8] = b"test";
+    const SESSION: VarInt = VarInt::from_u32(0);
+
+    /// A connected client and server connection, plus the endpoints that drive them.
+    async fn pair() -> (Connection, Connection, [Endpoint; 2]) {
+        pair_with(Default::default()).await
+    }
+
+    /// [`pair`], with the client using `transport`.
+    async fn pair_with(transport: QuicTransportConfig) -> (Connection, Connection, [Endpoint; 2]) {
+        let client = crate::crypto::endpoint()
+            .transport_config(transport)
+            .bind()
+            .await
+            .unwrap();
+        let server = crate::crypto::endpoint()
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+
+        let accept = async { server.accept().await.unwrap().await.unwrap() };
+        let (client_conn, server_conn) = tokio::join!(
+            async { client.connect(server.addr(), ALPN).await.unwrap() },
+            accept
+        );
+
+        (client_conn, server_conn, [client, server])
+    }
+
+    async fn http3_pair() -> (Session, Connection, Connected, Settings, [Endpoint; 2]) {
+        http3_pair_with(Default::default()).await
+    }
+
+    /// [`http3_pair`], with the session using `transport`.
+    async fn http3_pair_with(
+        transport: QuicTransportConfig,
+    ) -> (Session, Connection, Connected, Settings, [Endpoint; 2]) {
+        let (client, peer, endpoints) = pair_with(transport).await;
+        let establish = Session::connect_h3(client, url::Url::parse("https://localhost/").unwrap());
+        let accept = async {
+            let settings = Settings::connect(&peer).await.unwrap();
+            let connect = crate::Connecting::accept(&peer)
+                .await
+                .unwrap()
+                .respond(http::StatusCode::OK)
+                .await
+                .unwrap();
+            (connect, settings)
+        };
+        let (session, (connect, settings)) = tokio::join!(establish, accept);
+        (session.unwrap(), peer, connect, settings, endpoints)
+    }
+
+    fn small_window() -> QuicTransportConfig {
+        QuicTransportConfig::builder()
+            .stream_receive_window(critical_streams::WINDOW.into())
+            .build()
+    }
+
+    #[tokio::test]
+    async fn drains_peer_control_stream() {
+        let (session, peer, _connect, mut settings, _endpoints) =
+            http3_pair_with(small_window()).await;
+        critical_streams::check_control(&session, &peer, &mut settings.send).await;
+    }
+
+    #[tokio::test]
+    async fn drains_peer_qpack_streams() {
+        let (session, peer, _connect, _settings, _endpoints) =
+            http3_pair_with(small_window()).await;
+        critical_streams::check_qpack(&session, &peer).await;
+    }
+
+    /// Dropping the last session closes the connection at once, though the peer keeps CONNECT
+    /// open and a stream and a native handle remain.
+    #[tokio::test]
+    async fn final_drop_closes() {
+        for http3 in [true, false] {
+            let (session, peer, _held, _endpoints) = session_pair(http3).await;
+            let native = session.conn.clone();
+            let _stream = session.open_uni().await.unwrap();
+            drop(session);
+            assert!(
+                native.close_reason().is_some(),
+                "the connection outlived its last session (http3: {http3})"
+            );
+            let err = timeout(Duration::from_secs(5), peer.closed())
+                .await
+                .unwrap();
+            let code = crate::error::encode_stream_code(0, !http3);
+            assert!(
+                matches!(&err, endpoint::ConnectionError::ApplicationClosed(close) if close.error_code == code),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn clones_keep_the_session_open() {
+        for http3 in [true, false] {
+            let (session, peer, _held, _endpoints) = session_pair(http3).await;
+            let clone = session.clone();
+            drop(session);
+            assert!(clone.close_reason().is_none());
+            clone.send_datagram(Bytes::from_static(b"alive")).unwrap();
+            let datagram = timeout(Duration::from_secs(5), peer.read_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(datagram.ends_with(b"alive"));
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_close_survives_the_final_drop() {
+        for http3 in [true, false] {
+            let (session, peer, _held, _endpoints) = session_pair(http3).await;
+            session.close(42, b"first");
+            drop(session);
+            let err = timeout(Duration::from_secs(5), peer.closed())
+                .await
+                .unwrap();
+            let code = crate::error::encode_stream_code(42, !http3);
+            assert!(
+                matches!(&err, endpoint::ConnectionError::ApplicationClosed(close) if close.error_code == code && close.reason == b"first"[..]),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// A session, its peer, and the HTTP/3 streams the peer keeps open, if it has any.
+    async fn session_pair(
+        http3: bool,
+    ) -> (
+        Session,
+        Connection,
+        Option<(Connected, Settings)>,
+        [Endpoint; 2],
+    ) {
+        if http3 {
+            let (session, peer, connect, settings, endpoints) = http3_pair().await;
+            (session, peer, Some((connect, settings)), endpoints)
+        } else {
+            let (client, peer, endpoints) = pair().await;
+            (Session::raw(client), peer, None, endpoints)
+        }
+    }
+
+    #[tokio::test]
+    async fn clean_connect_fin_is_a_default_close() {
+        let (session, _peer, mut connect, _settings, _endpoints) = http3_pair().await;
+        connect.send.finish().unwrap();
+        let err = session.closed().await;
+        assert!(
+            matches!(&err, SessionError::WebTransportError(WebTransportError::Closed { code: 0, reason }) if reason.is_empty()),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_connect_data_is_a_protocol_failure() {
+        let (session, peer, mut connect, _settings, _endpoints) = http3_pair().await;
+        connect.send.write_all(&[0]).await.unwrap();
+        connect.send.finish().unwrap();
+        let err = peer.closed().await;
+        assert!(
+            matches!(&err, endpoint::ConnectionError::ApplicationClosed(close) if close.error_code.into_inner() == 0x10e),
+            "{err:?}"
+        );
+        assert!(matches!(
+            session.closed().await,
+            SessionError::WebTransportError(WebTransportError::CapsuleError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_connect_stream_preserves_the_connection_failure() {
+        let (session, peer, _connect, _settings, _endpoints) = http3_pair().await;
+        peer.close(0u32.into(), b"failure");
+        let err = session.closed().await;
+        assert!(
+            matches!(&err, SessionError::ConnectionError(endpoint::ConnectionError::ApplicationClosed(close)) if close.error_code.into_inner() == 0 && close.reason == b"failure"[..]),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_write_buf() {
+        let transport = QuicTransportConfig::builder()
+            .stream_receive_window(cancel_write::WINDOW.into())
+            .build();
+        let (client, server, _endpoints) = pair_with(transport).await;
+        cancel_write::check(&Session::raw(server), &client).await;
+    }
+
+    #[tokio::test]
+    async fn peer_stream_codes() {
+        let (session, peer, _connect, _settings, _endpoints) = http3_pair().await;
+        stream_codes::check(&session, &peer).await;
+        let (client, peer, _endpoints) = pair().await;
+        stream_codes::check_raw(&Session::raw(client), &peer).await;
+    }
+
+    #[tokio::test]
+    async fn receive_drop_uses_the_session_code_space() {
+        for raw in [false, true] {
+            let (client, peer, _endpoints) = pair().await;
+            let mut send = client.open_uni().await.unwrap();
+            send.write_all(b"data").await.unwrap();
+            let recv = peer.accept_uni().await.unwrap();
+            drop(RecvStream::new(recv, raw));
+            assert_eq!(
+                send.stopped().await.unwrap(),
+                Some(crate::error::encode_stream_code(0, raw))
+            );
+        }
+    }
+
+    fn assert_reset(err: SessionError) {
+        assert!(
+            matches!(
+                &err,
+                SessionError::WebTransportError(WebTransportError::ReadError(
+                    endpoint::ReadExactError::ReadError(endpoint::ReadError::Reset(code))
+                )) if code.into_inner() == 7
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// A uni stream reset before its header arrived reports the reset, not a foreign session.
+    #[tokio::test]
+    async fn uni_reset_before_header() {
+        let (client, server, _endpoints) = pair().await;
+
+        // The stream type alone, so the reset also cuts off the session ID.
+        let mut send = client.open_uni().await.unwrap();
+        send.write_all(&[0x40, 0x54]).await.unwrap();
+        send.reset(7u32.into()).unwrap();
+
+        let recv = server.accept_uni().await.unwrap();
+        let err = H3SessionAccept::decode_uni(recv, SESSION)
+            .await
+            .err()
+            .unwrap();
+        assert_reset(err);
+    }
+
+    /// A bi stream reset before its header arrived reports the reset, not a foreign session.
+    #[tokio::test]
+    async fn bi_reset_before_header() {
+        let (client, server, _endpoints) = pair().await;
+
+        let (mut send, _recv) = client.open_bi().await.unwrap();
+        send.reset(7u32.into()).unwrap();
+
+        let (send, recv) = server.accept_bi().await.unwrap();
+        let err = H3SessionAccept::decode_bi(send, recv, SESSION)
+            .await
+            .err()
+            .unwrap();
+        assert_reset(err);
+    }
+
+    /// A stream that names another session is still reported as `UnknownSession`.
+    #[tokio::test]
+    async fn uni_other_session() {
+        let (client, server, _endpoints) = pair().await;
+
+        let mut send = client.open_uni().await.unwrap();
+        send.write_all(&[0x40, 0x54, 0x04]).await.unwrap();
+        send.finish().unwrap();
+
+        let recv = server.accept_uni().await.unwrap();
+        let err = H3SessionAccept::decode_uni(recv, SESSION)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err,
+                SessionError::WebTransportError(WebTransportError::UnknownSession)
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// A peer without datagram support reports a max datagram size of 0 instead of panicking.
+    #[tokio::test]
+    async fn no_datagram_support() {
+        let transport = QuicTransportConfig::builder()
+            .datagram_receive_buffer_size(None)
+            .build();
+        let (_client, server, _endpoints) = pair_with(transport).await;
+
+        assert_eq!(Session::raw(server).max_datagram_size(), 0);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/stream_codes.rs"]
+mod stream_codes;
+
+#[cfg(test)]
+#[path = "../../tests/cancel_write.rs"]
+mod cancel_write;
+
+#[cfg(test)]
+#[path = "../../tests/critical_streams.rs"]
+mod critical_streams;

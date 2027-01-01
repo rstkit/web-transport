@@ -1,8 +1,8 @@
 {
 	"name": "@moq/qmux",
 	"author": "Luke Curley <kixelated@gmail.com>",
-	"version": "0.1.1",
-	"description": "QMux protocol (draft-ietf-quic-qmux-01) over WebSockets",
+	"version": "0.3.6",
+	"description": "QMux protocol (draft-ietf-quic-qmux-02) over WebSockets",
 	"type": "module",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": "github:moq-dev/web-transport",
@@ -13,19 +13,22 @@
 	"files": [
 		"./src"
 	],
+	"dependencies": {
+		"@moq/web-socket-stream": "workspace:*"
+	},
 	"scripts": {
-		"build": "rimraf dist && tsc && tsx ../common/package.ts",
-		"dev": "tsc --watch",
-		"check": "tsc --noEmit",
+		"build": "rimraf dist && tsc && bun ../common/package.ts",
+		"check": "tsc --project tsconfig.tests.json --noEmit",
 		"example": "tsx examples/client.ts",
-		"release": "bun ../common/release.ts"
+		"test": "bun test src",
+		"test:interop": "bun test tests/interop.test.ts"
 	},
 	"devDependencies": {
-		"@types/bun": "^1.3.14",
-		"@types/node": "^24.3.0",
-		"rimraf": "^6.0.1",
-		"tsx": "^4.20.5",
-		"typescript": "^5.9.2"
+		"@types/bun": "^1.5.0",
+		"@types/node": "^26.6.12",
+		"rimraf": "^6.1.5",
+		"tsx": "^4.23.16",
+		"typescript": "7.1.2"
 	},
 	"keywords": [
 		"qmux",

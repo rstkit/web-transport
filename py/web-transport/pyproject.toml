@@ -11,11 +11,9 @@ requires-python = ">=3.12"
 license = "MIT OR Apache-2.0"
 authors = [{ name = "ai-and-i", email = "ai.and.i.project@gmail.com" }]
 keywords = ["webtransport", "quic", "http3", "asyncio", "networking"]
-dependencies = ["cryptography>=43.0"]
+dependencies = ["cryptography>=50.0.0"]
 classifiers = [
     "Development Status :: 3 - Alpha",
-    "License :: OSI Approved :: MIT License",
-    "License :: OSI Approved :: Apache Software License",
     "Topic :: Internet",
     "Topic :: System :: Networking",
     "Programming Language :: Rust",
@@ -40,24 +38,20 @@ python-source = "python"
 module-name = "web_transport._uniffi"
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
-# UniFFI-generated bindings live at python/web_transport/_uniffi/ after
-# `maturin develop` (and in the wheel). They're vendored, machine-emitted
-# Python — ruff/ty would never agree with the generator's style choices.
 [tool.ruff]
 extend-exclude = ["python/web_transport/_uniffi"]
 
-[tool.ty.src]
-exclude = ["python/web_transport/_uniffi"]
+[tool.ruff.lint]
+select = ["D1"]
 
 [dependency-groups]
 dev = [
     "maturin>=1.0,<2.0",
-    "playwright>=1.40",
-    "pytest>=8.0",
+    "playwright>=1.57",
+    "pytest>=9.0.3",
     "pytest-asyncio>=0.24",
-    "ruff>=0.8",
-    "ty>=0.0.1a1",
 ]

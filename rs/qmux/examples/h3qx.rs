@@ -20,6 +20,9 @@ use url::Url;
 use web_transport_proto::{ConnectRequest, ConnectResponse, Settings};
 use web_transport_trait::{RecvStream, SendStream, Session as _};
 
+// Bound each SETTINGS or CONNECT message in this example.
+const MAX_HANDSHAKE_SIZE: usize = 64 * 1024;
+
 /// The ALPN for HTTP/3 over QMux draft-01.
 const H3QX_ALPN: &str = "h3qx-01";
 
@@ -33,12 +36,17 @@ async fn main() -> anyhow::Result<()> {
     // Spawn the server task.
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let session = qmux::tcp::accept(stream, Version::QMux01).await.unwrap();
+        let session = qmux::tcp::Config::new(Version::QMux01)
+            .accept(stream)
+            .await
+            .unwrap();
         run_server(session).await.unwrap();
     });
 
     // Connect the client.
-    let session = qmux::tcp::connect(addr, Version::QMux01).await?;
+    let session = qmux::tcp::Config::new(Version::QMux01)
+        .connect(addr)
+        .await?;
     run_client(session).await?;
 
     server.await?;
@@ -66,8 +74,12 @@ async fn recv_settings(session: &Session) -> anyhow::Result<Settings> {
     let mut uni = session.accept_uni().await?;
 
     // Read all data from the control stream.
-    let data = uni.read_all().await?;
-    let settings = Settings::decode(&mut data.as_ref())?;
+    let data = uni.read_all(MAX_HANDSHAKE_SIZE).await?;
+    let settings = Settings::decode(&mut data.as_ref()).inspect_err(|err| {
+        if matches!(err, web_transport_proto::SettingsError::InvalidWtEnabled(_)) {
+            session.close(0x109, "invalid SETTINGS_WT_ENABLED");
+        }
+    })?;
 
     let wt = settings.supports_webtransport();
     println!("  received SETTINGS (supports_webtransport={wt})");
@@ -87,7 +99,9 @@ async fn run_client(session: Session) -> anyhow::Result<()> {
     let (mut send, mut recv) = session.open_bi().await?;
 
     let url: Url = "https://localhost/webtransport".parse()?;
-    let request = ConnectRequest::new(url).with_protocol(H3QX_ALPN);
+    let request = ConnectRequest::new(url)
+        .with_peer_settings(&settings)
+        .with_protocol(H3QX_ALPN);
 
     let mut buf = BytesMut::new();
     request.encode(&mut buf)?;
@@ -96,7 +110,7 @@ async fn run_client(session: Session) -> anyhow::Result<()> {
     println!("[client] sent CONNECT request");
 
     // Read the response.
-    let response_data = recv.read_all().await?;
+    let response_data = recv.read_all(MAX_HANDSHAKE_SIZE).await?;
     let response = ConnectResponse::decode(&mut response_data.as_ref())?;
     println!(
         "[client] received response: {} (protocol={:?})",
@@ -119,7 +133,7 @@ async fn run_server(session: Session) -> anyhow::Result<()> {
     // Accept the bidi request stream with the CONNECT request.
     let (mut send, mut recv) = session.accept_bi().await?;
 
-    let request_data = recv.read_all().await?;
+    let request_data = recv.read_all(MAX_HANDSHAKE_SIZE).await?;
     let request = ConnectRequest::decode(&mut request_data.as_ref())?;
     println!(
         "[server] received CONNECT request: {} (protocols={:?})",
@@ -127,7 +141,7 @@ async fn run_server(session: Session) -> anyhow::Result<()> {
     );
 
     // Respond with 200 OK.
-    let response = ConnectResponse::OK.with_protocol(H3QX_ALPN);
+    let response = ConnectResponse::default().with_protocol(H3QX_ALPN);
 
     let mut buf = BytesMut::new();
     response.encode(&mut buf)?;

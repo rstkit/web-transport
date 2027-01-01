@@ -1,19 +1,23 @@
 [package]
 name = "qmux"
-description = "QMux protocol (draft-ietf-quic-qmux-01) over reliable transports"
+description = "QMux protocol (draft-ietf-quic-qmux-02) over reliable transports"
 authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/web-transport"
 license = "MIT OR Apache-2.0"
 
-version = "0.1.1"
+version = "0.7.0"
 edition = "2021"
 
 keywords = ["quic", "qmux", "webtransport", "multiplexing"]
 categories = ["network-programming"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = ["tls", "wss"]
 tcp = ["tokio/net", "tokio/io-util"]
+uds = ["tokio/net", "tokio/io-util"]
 tls = ["tcp", "dep:tokio-rustls", "dep:rustls"]
 ws = ["dep:tokio-tungstenite", "dep:futures"]
 wss = ["ws", "dep:rustls", "tokio-tungstenite/rustls-tls-native-roots"]
@@ -23,24 +27,41 @@ bytes = "1"
 futures = { version = "0.3", optional = true }
 rustls = { version = "0.23", optional = true }
 thiserror = "2"
-tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
+tokio = { version = "1.37", features = ["sync", "time", "macros", "rt"] }
 
 # Optional: TLS
 tokio-rustls = { version = "0.26", optional = true }
 
 # Optional: WebSocket
-tokio-tungstenite = { version = "0.29", optional = true }
+tokio-tungstenite = { version = "0.30", optional = true }
 tracing = "0.1"
 web-transport-proto = { workspace = true }
 web-transport-trait = { workspace = true }
 
+# TCP_INFO / TCP_CONNECTION_INFO for `SocketStats`.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 anyhow = "1"
-tokio = { version = "1", features = ["full"] }
+rcgen = "0.14"
+tokio = { version = "1.37", features = ["full", "test-util"] }
 url = "2"
 web-transport-proto = { workspace = true }
 web-transport-trait = { workspace = true }
 
+[lints]
+workspace = true
+
+[[bench]]
+name = "credit"
+harness = false
+required-features = ["tcp"]
+
 [[example]]
 name = "h3qx"
 required-features = ["tcp"]
+
+[[example]]
+name = "interop-server"
+required-features = ["ws"]

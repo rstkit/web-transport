@@ -9,87 +9,140 @@
 //! Not `#[uniffi(flat_error)]` — we need structured field access on the
 //! foreign side (e.g. `SessionClosedByPeer.code`, `StreamIncompleteRead.partial`).
 
+/// One HTTP field line, preserving repeated names and the exact value bytes.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct HttpHeader {
+    /// The lowercase HTTP field name.
+    pub name: String,
+    /// The HTTP field value bytes.
+    pub value: Vec<u8>,
+}
+
 /// Error returned by all UniFFI-exported functions.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum WebTransportError {
     // ---- session errors -------------------------------------------------
+    /// The client could not establish a session.
     #[error("connect: {0}")]
     Connect(String),
 
     #[error("session rejected: HTTP {status_code}: {detail}")]
-    SessionRejected { status_code: u16, detail: String },
+    /// The peer rejected CONNECT with a status, negotiated protocol and ordinary headers.
+    SessionRejected {
+        /// HTTP status returned by the server.
+        status_code: u16,
+        /// Application protocol selected in the response, if any.
+        protocol: Option<String>,
+        /// Response fields, including repeated names.
+        headers: Vec<HttpHeader>,
+        /// Diagnostic description of the rejection.
+        detail: String,
+    },
 
+    /// The peer closed the session or its underlying connection.
     #[error("session closed by peer ({closed_by}): {reason}")]
     SessionClosedByPeer {
+        /// Source of the close (session, application, transport, or connection-reset).
         closed_by: String,
+        /// Close code when available and representable for this source.
         code: Option<u64>,
+        /// Reason supplied by the peer.
         reason: String,
     },
 
+    /// The local endpoint closed the session.
     #[error("session closed locally")]
     SessionClosedLocally,
 
+    /// The connection exceeded its idle timeout.
     #[error("session timed out")]
     SessionTimeout,
 
+    /// A QUIC, HTTP/3, or WebTransport protocol error occurred.
     #[error("protocol: {0}")]
     Protocol(String),
 
     // ---- stream errors --------------------------------------------------
+    /// The peer interrupted one direction of a stream.
     #[error("stream {kind} by peer with code {code}")]
-    StreamClosedByPeer { kind: String, code: u32 },
+    StreamClosedByPeer {
+        /// Either reset for an incoming stream or stop for an outgoing stream.
+        kind: String,
+        /// Application error code supplied by the peer.
+        code: u32,
+    },
 
+    /// The local endpoint already closed this stream direction.
     #[error("stream closed locally")]
     StreamClosedLocally,
 
+    /// Reading to the end exceeded the requested byte limit.
     #[error("stream data exceeded {limit} byte limit")]
-    StreamTooLong { limit: u64 },
+    StreamTooLong {
+        /// Maximum number of bytes the caller allowed.
+        limit: u64,
+    },
 
+    /// The stream ended before an exact read could complete.
     #[error("expected {expected} bytes, got {got} before EOF")]
     StreamIncompleteRead {
+        /// Number of bytes requested.
         expected: u64,
+        /// Number of bytes received before the end of the stream.
         got: u64,
+        /// Bytes received by the incomplete read.
         partial: Vec<u8>,
     },
 
     // ---- datagram errors ------------------------------------------------
+    /// The payload exceeds the current datagram size limit.
     #[error("datagram too large")]
     DatagramTooLarge,
 
+    /// This connection cannot send datagrams.
     #[error("datagrams not supported: {reason}")]
-    DatagramNotSupported { reason: String },
+    DatagramNotSupported {
+        /// Either unsupported_by_peer or disabled_locally.
+        reason: String,
+    },
 
     // ---- miscellaneous --------------------------------------------------
+    /// An argument or configuration value was invalid.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    /// An I/O operation or runtime task failed.
     #[error("io: {0}")]
     Io(String),
 
+    /// The operation was cancelled before it completed.
     #[error("cancelled")]
     Cancelled,
 }
 
 impl WebTransportError {
-    pub fn invalid(msg: impl Into<String>) -> Self {
+    pub(crate) fn invalid(msg: impl Into<String>) -> Self {
         Self::InvalidArgument(msg.into())
     }
 
-    pub fn protocol(msg: impl Into<String>) -> Self {
+    pub(crate) fn protocol(msg: impl Into<String>) -> Self {
         Self::Protocol(msg.into())
     }
 }
 
 // ---------------------------------------------------------------------------
 // Mapping from web-transport-quinn / quinn types to WebTransportError.
-// Mirrors `rs/web-transport-python/src/errors.rs`.
 // ---------------------------------------------------------------------------
+
+pub(crate) fn report(err: impl std::error::Error + Send + Sync + 'static) -> String {
+    format!("{:#}", anyhow::Error::new(err))
+}
 
 fn close_reason_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-pub fn map_connection_error(err: quinn::ConnectionError) -> WebTransportError {
+pub(crate) fn map_connection_error(err: quinn::ConnectionError) -> WebTransportError {
     match err {
         quinn::ConnectionError::TimedOut => WebTransportError::SessionTimeout,
         quinn::ConnectionError::LocallyClosed => WebTransportError::SessionClosedLocally,
@@ -127,24 +180,24 @@ pub fn map_connection_error(err: quinn::ConnectionError) -> WebTransportError {
     }
 }
 
-pub fn map_session_error(err: web_transport_quinn::SessionError) -> WebTransportError {
+pub(crate) fn map_session_error(err: web_transport_quinn::SessionError) -> WebTransportError {
     match err {
         web_transport_quinn::SessionError::ConnectionError(ce) => map_connection_error(ce),
-        web_transport_quinn::SessionError::WebTransportError(ref wte) => match wte {
+        web_transport_quinn::SessionError::WebTransportError(wte) => match wte {
             web_transport_quinn::WebTransportError::Closed(code, reason) => {
                 WebTransportError::SessionClosedByPeer {
                     closed_by: "session".into(),
-                    code: Some(*code as u64),
-                    reason: reason.clone(),
+                    code: Some(code as u64),
+                    reason,
                 }
             }
-            _ => WebTransportError::protocol(wte.to_string()),
+            _ => WebTransportError::protocol(report(wte)),
         },
         web_transport_quinn::SessionError::SendDatagramError(sde) => map_send_datagram_error(sde),
     }
 }
 
-pub fn map_write_error(err: web_transport_quinn::WriteError) -> WebTransportError {
+pub(crate) fn map_write_error(err: web_transport_quinn::WriteError) -> WebTransportError {
     match err {
         web_transport_quinn::WriteError::Stopped(code) => WebTransportError::StreamClosedByPeer {
             kind: "stop".into(),
@@ -158,7 +211,7 @@ pub fn map_write_error(err: web_transport_quinn::WriteError) -> WebTransportErro
     }
 }
 
-pub fn map_read_error(err: web_transport_quinn::ReadError) -> WebTransportError {
+pub(crate) fn map_read_error(err: web_transport_quinn::ReadError) -> WebTransportError {
     match err {
         web_transport_quinn::ReadError::Reset(code) => WebTransportError::StreamClosedByPeer {
             kind: "reset".into(),
@@ -175,7 +228,7 @@ pub fn map_read_error(err: web_transport_quinn::ReadError) -> WebTransportError 
     }
 }
 
-pub fn map_read_to_end_error(
+pub(crate) fn map_read_to_end_error(
     err: web_transport_quinn::ReadToEndError,
     limit: usize,
 ) -> WebTransportError {
@@ -187,7 +240,7 @@ pub fn map_read_to_end_error(
     }
 }
 
-pub fn map_read_exact_error(
+pub(crate) fn map_read_exact_error(
     err: web_transport_quinn::ReadExactError,
     expected: usize,
     buf: &[u8],
@@ -204,7 +257,7 @@ pub fn map_read_exact_error(
     }
 }
 
-pub fn map_send_datagram_error(err: quinn::SendDatagramError) -> WebTransportError {
+pub(crate) fn map_send_datagram_error(err: quinn::SendDatagramError) -> WebTransportError {
     match err {
         quinn::SendDatagramError::UnsupportedByPeer => WebTransportError::DatagramNotSupported {
             reason: "unsupported_by_peer".into(),
@@ -217,38 +270,80 @@ pub fn map_send_datagram_error(err: quinn::SendDatagramError) -> WebTransportErr
     }
 }
 
-pub fn map_client_error(err: web_transport_quinn::ClientError) -> WebTransportError {
+pub(crate) fn map_client_error(err: web_transport_quinn::ClientError) -> WebTransportError {
     match &err {
         web_transport_quinn::ClientError::HttpError(
-            web_transport_quinn::ConnectError::ProtoError(
-                web_transport_quinn::proto::ConnectError::WrongStatus(Some(status)),
-            ),
+            web_transport_quinn::ConnectError::ErrorStatus(response),
         ) => WebTransportError::SessionRejected {
-            status_code: status.as_u16(),
-            detail: err.to_string(),
+            status_code: response.status.as_u16(),
+            protocol: response.protocol.clone(),
+            headers: response
+                .headers
+                .iter()
+                .map(|(name, value)| HttpHeader {
+                    name: name.to_string(),
+                    value: value.as_bytes().to_vec(),
+                })
+                .collect(),
+            detail: report(err),
         },
-        _ => WebTransportError::Connect(err.to_string()),
+        _ => WebTransportError::Connect(report(err)),
     }
 }
 
-pub fn map_server_error(err: web_transport_quinn::ServerError) -> WebTransportError {
+pub(crate) fn map_server_error(err: web_transport_quinn::ServerError) -> WebTransportError {
     match err {
         web_transport_quinn::ServerError::Connection(ce) => map_connection_error(ce),
-        web_transport_quinn::ServerError::UnexpectedEnd
-        | web_transport_quinn::ServerError::WriteError(_)
-        | web_transport_quinn::ServerError::ReadError(_)
-        | web_transport_quinn::ServerError::SettingsError(_)
+        web_transport_quinn::ServerError::SettingsError(_)
         | web_transport_quinn::ServerError::ConnectError(_)
         | web_transport_quinn::ServerError::IoError(_)
-        | web_transport_quinn::ServerError::Rustls(_) => {
-            WebTransportError::protocol(err.to_string())
-        }
+        | web_transport_quinn::ServerError::Rustls(_)
+        | web_transport_quinn::ServerError::Crypto(_) => WebTransportError::protocol(report(err)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_response_preserves_fields() {
+        use web_transport_quinn::{proto::ConnectResponse, ClientError, ConnectError};
+        let response = ConnectResponse::new(http::StatusCode::FORBIDDEN)
+            .with_protocol("moq")
+            .with_header(
+                http::header::SET_COOKIE,
+                http::HeaderValue::from_static("a=1"),
+            )
+            .with_header(
+                http::header::SET_COOKIE,
+                http::HeaderValue::from_static("b=2"),
+            );
+        let error = map_client_error(ClientError::HttpError(ConnectError::ErrorStatus(Box::new(
+            response,
+        ))));
+        let WebTransportError::SessionRejected {
+            status_code,
+            protocol,
+            headers,
+            ..
+        } = error
+        else {
+            panic!("not a rejection")
+        };
+        assert_eq!(status_code, 403);
+        assert_eq!(protocol.as_deref(), Some("moq"));
+        assert_eq!(
+            headers
+                .iter()
+                .map(|h| (h.name.as_str(), h.value.as_slice()))
+                .collect::<Vec<_>>(),
+            [
+                ("set-cookie", b"a=1".as_slice()),
+                ("set-cookie", b"b=2".as_slice())
+            ]
+        );
+    }
 
     #[test]
     fn timeout_maps_to_session_timeout() {

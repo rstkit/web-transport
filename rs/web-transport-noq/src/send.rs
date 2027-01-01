@@ -5,9 +5,12 @@ use std::{
     task::{Context, Poll},
 };
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 
-use crate::{ClosedStream, SessionError, WriteError};
+use crate::{
+    error::{decode_stream_code, encode_stream_code},
+    ClosedStream, SessionError, StoppedError, WriteError,
+};
 
 /// A stream that can be used to send bytes. See [`noq::SendStream`].
 ///
@@ -17,16 +20,27 @@ use crate::{ClosedStream, SessionError, WriteError};
 pub struct SendStream {
     stream: noq::SendStream,
     error: Arc<OnceLock<SessionError>>,
+    raw: bool,
 }
 
 impl SendStream {
-    pub(crate) fn new(stream: noq::SendStream, error: Arc<OnceLock<SessionError>>) -> Self {
-        Self { stream, error }
+    pub(crate) fn new(
+        stream: noq::SendStream,
+        error: Arc<OnceLock<SessionError>>,
+        raw: bool,
+    ) -> Self {
+        Self { stream, error, raw }
     }
 
     /// Replace connection-level errors with the stored session error if available.
-    fn map_error(&self, e: impl Into<WriteError>) -> WriteError {
-        let e = e.into();
+    fn map_error(&self, e: noq::WriteError) -> WriteError {
+        let e = match e {
+            noq::WriteError::Stopped(code) => match decode_stream_code(code, self.raw) {
+                Some(code) => WriteError::Stopped(code),
+                None => WriteError::InvalidStopped(code),
+            },
+            e => e.into(),
+        };
         if let Some(err) = self.error.get() {
             if matches!(&e, WriteError::SessionError(_)) {
                 return WriteError::SessionError(err.clone());
@@ -37,23 +51,27 @@ impl SendStream {
 
     /// Abruptly reset the stream with the provided error code. See [`noq::SendStream::reset`].
     /// This is a u32 with WebTransport because we share the error space with HTTP/3.
+    /// A raw QUIC session sends the code as is.
     pub fn reset(&mut self, code: u32) -> Result<(), ClosedStream> {
-        let code = web_transport_proto::error_to_http3(code);
-        let code = noq::VarInt::try_from(code).unwrap();
+        let code = encode_stream_code(code, self.raw);
         self.stream.reset(code).map_err(Into::into)
     }
 
-    /// Wait until the stream has been stopped and return the error code. See [`noq::SendStream::stopped`].
+    /// Return the peer's stop code, or `None` when the stream finishes without a stop.
     ///
-    /// Unlike Noq, this returns None if the code is not a valid WebTransport error code.
-    /// Also unlike Noq, this returns a SessionError, not a StoppedError, because 0-RTT is not supported.
-    pub async fn stopped(&self) -> Result<Option<u32>, SessionError> {
+    /// An undecodable code returns [`StoppedError::InvalidCode`].
+    pub async fn stopped(&self) -> Result<Option<u32>, StoppedError> {
         match self.stream.stopped().await {
-            Ok(Some(code)) => Ok(web_transport_proto::error_from_http3(code.into_inner())),
+            Ok(Some(code)) => decode_stream_code(code, self.raw)
+                .map(Some)
+                .ok_or(StoppedError::InvalidCode(code)),
             Ok(None) => Ok(None),
-            Err(noq::StoppedError::ConnectionLost(conn_err)) => {
-                Err(self.error.get().cloned().unwrap_or_else(|| conn_err.into()))
-            }
+            Err(noq::StoppedError::ConnectionLost(conn_err)) => Err(self
+                .error
+                .get()
+                .cloned()
+                .unwrap_or_else(|| conn_err.into())
+                .into()),
             Err(noq::StoppedError::ZeroRttRejected) => unreachable!("0-RTT not supported"),
         }
     }
@@ -110,10 +128,12 @@ impl SendStream {
         self.stream.finish().map_err(Into::into)
     }
 
+    /// Set the send priority. Higher values are scheduled first.
     pub fn set_priority(&self, order: i32) -> Result<(), ClosedStream> {
         self.stream.set_priority(order).map_err(Into::into)
     }
 
+    /// Return the current send priority of this stream.
     pub fn priority(&self) -> Result<i32, ClosedStream> {
         self.stream.priority().map_err(Into::into)
     }
@@ -152,8 +172,8 @@ impl tokio::io::AsyncWrite for SendStream {
 impl web_transport_trait::SendStream for SendStream {
     type Error = WriteError;
 
-    fn set_priority(&mut self, order: u8) {
-        Self::set_priority(self, order.into()).ok();
+    fn set_priority(&mut self, order: i32) {
+        Self::set_priority(self, order).ok();
     }
 
     fn reset(&mut self, code: u32) {
@@ -168,20 +188,11 @@ impl web_transport_trait::SendStream for SendStream {
         Self::write(self, buf).await
     }
 
-    async fn write_buf<B: Buf + Send>(&mut self, buf: &mut B) -> Result<usize, Self::Error> {
-        // This can avoid making a copy when Buf is Bytes, as Noq will allocate anyway.
-        let size = buf.chunk().len();
-        let chunk = buf.copy_to_bytes(size);
-        self.write_chunk(chunk).await?;
-        Ok(size)
-    }
-
     async fn write_chunk(&mut self, chunk: Bytes) -> Result<(), Self::Error> {
         self.write_chunk(chunk).await
     }
 
     async fn closed(&mut self) -> Result<(), Self::Error> {
-        // NOTE: This used to require &mut in an older version of Noq.
         match self.stopped().await? {
             Some(code) => Err(WriteError::Stopped(code)),
             None => Ok(()),

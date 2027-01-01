@@ -1,31 +1,49 @@
 use std::sync::Arc;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{Frame, VarInt, VarIntUnexpectedEnd, MAX_FRAME_SIZE};
 
 // CloseWebTransportSession capsule type (draft-ietf-webtrans-http3-06).
 const CLOSE_WEBTRANSPORT_SESSION_TYPE: u64 = 0x2843;
 
+/// A control message carried in DATA frames on the CONNECT stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Capsule {
-    CloseWebTransportSession { code: u32, reason: String },
-    Grease { num: u64 },
-    Unknown { typ: VarInt, payload: Bytes },
+    /// End the WebTransport session.
+    CloseWebTransportSession {
+        /// Application close code.
+        code: u32,
+        /// UTF-8 explanation of the close.
+        reason: String,
+    },
+    /// A reserved capsule that exercises handling of unknown types.
+    Grease {
+        /// Index N in the reserved type formula `0x29 * N + 0x17`.
+        num: u64,
+    },
+    /// An unrecognized capsule with its contents preserved.
+    Unknown {
+        /// Capsule type identifier.
+        typ: VarInt,
+        /// Raw bytes following the capsule length.
+        payload: Bytes,
+    },
 }
 
 impl Capsule {
+    /// Decode one capsule from its type, length, and payload.
     pub fn decode<B: Buf>(buf: &mut B) -> Result<Self, CapsuleError> {
         let typ = VarInt::decode(buf)?;
         let length = VarInt::decode(buf)?;
 
-        let mut payload = buf.take(length.into_inner() as usize);
-
         // Check declared length first - reject immediately if too large
-        if payload.limit() > MAX_FRAME_SIZE as usize {
+        if length.into_inner() > MAX_FRAME_SIZE {
             return Err(CapsuleError::MessageTooLong);
         }
+
+        let mut payload = buf.take(length.into_inner() as usize);
 
         // Then check if all declared bytes are buffered
         if payload.remaining() < payload.limit() {
@@ -74,66 +92,7 @@ impl Capsule {
         }
     }
 
-    /// Read a capsule from a stream, consuming only the exact bytes of the capsule.
-    ///
-    /// Returns `Ok(None)` if the stream is cleanly closed (EOF before any bytes).
-    pub async fn read<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<Self>, CapsuleError> {
-        let typ = match VarInt::read_optional(stream).await {
-            Ok(Some(v)) => v,
-            Ok(None) => return Ok(None), // Clean EOF
-            Err(_) => return Err(CapsuleError::UnexpectedEnd),
-        };
-        let length = VarInt::read(stream)
-            .await
-            .map_err(|_| CapsuleError::UnexpectedEnd)?;
-
-        let length = length.into_inner();
-        let typ_val = typ.into_inner();
-
-        if length > MAX_FRAME_SIZE {
-            return Err(CapsuleError::MessageTooLong);
-        }
-
-        let mut payload = stream.take(length);
-
-        if let Some(num) = is_grease(typ_val) {
-            let n = tokio::io::copy(&mut payload, &mut tokio::io::sink()).await?;
-            if n < length {
-                return Err(CapsuleError::UnexpectedEnd);
-            }
-            return Ok(Some(Self::Grease { num }));
-        }
-
-        let mut buf = Vec::with_capacity(length as usize);
-        payload.read_to_end(&mut buf).await?;
-
-        if buf.len() < length as usize {
-            return Err(CapsuleError::UnexpectedEnd);
-        }
-
-        match typ_val {
-            CLOSE_WEBTRANSPORT_SESSION_TYPE => {
-                let mut data = buf.as_slice();
-                if data.remaining() < 4 {
-                    return Err(CapsuleError::UnexpectedEnd);
-                }
-
-                let error_code = data.get_u32();
-                let error_message =
-                    String::from_utf8(data.to_vec()).map_err(|_| CapsuleError::InvalidUtf8)?;
-
-                Ok(Some(Self::CloseWebTransportSession {
-                    code: error_code,
-                    reason: error_message,
-                }))
-            }
-            _ => Ok(Some(Self::Unknown {
-                typ,
-                payload: Bytes::from(buf),
-            })),
-        }
-    }
-
+    /// Append the capsule type, length, and payload to the buffer.
     pub fn encode<B: BufMut>(&self, buf: &mut B) {
         match self {
             Self::CloseWebTransportSession {
@@ -180,13 +139,6 @@ impl Capsule {
             }
         }
     }
-
-    pub async fn write<S: AsyncWrite + Unpin>(&self, stream: &mut S) -> Result<(), CapsuleError> {
-        let mut buf = BytesMut::new();
-        self.encode(&mut buf);
-        stream.write_all_buf(&mut buf).await?;
-        Ok(())
-    }
 }
 
 // RFC 9297 Section 5.4: Capsule types of the form 0x29 * N + 0x17
@@ -203,26 +155,29 @@ fn is_grease(val: u64) -> Option<u64> {
     }
 }
 
+/// Failure reading a capsule from a buffer or CONNECT stream.
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum CapsuleError {
+    /// The capsule or its enclosing frame was truncated.
     #[error("unexpected end of buffer")]
     UnexpectedEnd,
 
+    /// The close reason is not valid UTF-8.
     #[error("invalid UTF-8")]
     InvalidUtf8,
 
+    /// The declared payload exceeds the size limit.
     #[error("message too long")]
     MessageTooLong,
 
-    #[error("unknown capsule type: {0:?}")]
-    UnknownType(VarInt),
-
-    #[error("varint decode error: {0:?}")]
+    /// A variable-length integer was truncated.
+    #[error("varint decode error")]
     VarInt(#[from] VarIntUnexpectedEnd),
 
-    #[error("io error: {0}")]
-    Io(Arc<std::io::Error>),
+    /// Reading the CONNECT stream failed.
+    #[error("io error")]
+    Io(#[source] Arc<std::io::Error>),
 }
 
 impl From<std::io::Error> for CapsuleError {
@@ -231,52 +186,91 @@ impl From<std::io::Error> for CapsuleError {
     }
 }
 
+// The size of the capsule at the front of `buf`. While its type and length are incomplete,
+// a lower bound greater than `buf.len()`.
+fn capsule_size(mut buf: &[u8]) -> Result<usize, CapsuleError> {
+    // A varint's first byte gives its size.
+    let mut header = 0;
+    for _ in 0..2 {
+        let Some(first) = buf.get(header) else {
+            return Ok(header + 1);
+        };
+        header += 1 << (first >> 6);
+    }
+    if buf.len() < header {
+        return Ok(header);
+    }
+
+    VarInt::decode(&mut buf)?;
+    let length = VarInt::decode(&mut buf)?.into_inner();
+    if length > MAX_FRAME_SIZE {
+        return Err(CapsuleError::MessageTooLong);
+    }
+    Ok(header + length as usize)
+}
+
 /// Reads capsules from an HTTP/3 CONNECT stream where capsule protocol
 /// data is carried inside DATA frames (RFC 9297 Section 3.2).
 ///
 /// Handles capsules split across multiple DATA frames and multiple
-/// capsules within a single DATA frame.
+/// capsules within a single DATA frame. Buffers at most one capsule, and
+/// decodes it once its declared length has arrived.
 pub struct Http3CapsuleReader<S> {
     stream: S,
+    /// The start of the next capsule, never any byte past its end.
     buf: BytesMut,
+    /// Unread bytes in the current DATA frame.
+    frame: usize,
 }
 
 impl<S: AsyncRead + Unpin> Http3CapsuleReader<S> {
+    /// Start reading capsules at an HTTP/3 frame boundary.
     pub fn new(stream: S) -> Self {
         Self {
             stream,
             buf: BytesMut::new(),
+            frame: 0,
         }
     }
 
     /// Read the next capsule. Returns `Ok(None)` on clean EOF.
+    ///
+    /// A complete capsule too short for its type is [`CapsuleError::UnexpectedEnd`].
     pub async fn read(&mut self) -> Result<Option<Capsule>, CapsuleError> {
         loop {
-            if !self.buf.is_empty() {
-                let mut slice = &self.buf[..];
-                match Capsule::decode(&mut slice) {
-                    Ok(capsule) => {
-                        self.buf.advance(self.buf.len() - slice.len());
-                        return Ok(Some(capsule));
-                    }
-                    Err(CapsuleError::UnexpectedEnd | CapsuleError::VarInt(_)) => {}
-                    Err(e) => return Err(e),
-                }
+            let size = capsule_size(&self.buf)?;
+            if self.buf.len() == size {
+                // The capsule is complete, so any error is final.
+                let capsule = Capsule::decode(&mut &self.buf[..])?;
+                self.buf.clear();
+                return Ok(Some(capsule));
             }
 
-            if !self.read_data_frame().await? {
+            if self.frame == 0 {
+                if self.next_data_frame().await? {
+                    continue;
+                }
                 return if self.buf.is_empty() {
                     Ok(None)
                 } else {
                     Err(CapsuleError::UnexpectedEnd)
                 };
             }
+
+            let len = self.frame.min(size - self.buf.len());
+            self.buf.reserve(len);
+            let mut limited = (&mut self.stream).take(len as u64);
+            let n = limited.read_buf(&mut self.buf).await?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            self.frame -= n;
         }
     }
 
-    /// Read the next HTTP/3 DATA frame into the buffer, skipping non-DATA frames.
+    /// Advance to the payload of the next HTTP/3 DATA frame, skipping non-DATA frames.
     /// Returns `false` on EOF.
-    async fn read_data_frame(&mut self) -> Result<bool, CapsuleError> {
+    async fn next_data_frame(&mut self) -> Result<bool, CapsuleError> {
         loop {
             let frame_type = match VarInt::read_optional(&mut self.stream).await {
                 Ok(Some(v)) => Frame(v),
@@ -286,26 +280,22 @@ impl<S: AsyncRead + Unpin> Http3CapsuleReader<S> {
             let len = VarInt::read(&mut self.stream)
                 .await
                 .map_err(|_| CapsuleError::UnexpectedEnd)?
-                .into_inner() as usize;
+                .into_inner();
 
-            if len > MAX_FRAME_SIZE as usize {
+            if len > MAX_FRAME_SIZE {
                 return Err(CapsuleError::MessageTooLong);
             }
 
             if frame_type != Frame::DATA {
-                let mut limited = (&mut self.stream).take(len as u64);
+                let mut limited = (&mut self.stream).take(len);
                 let n = tokio::io::copy(&mut limited, &mut tokio::io::sink()).await?;
-                if (n as usize) < len {
+                if n < len {
                     return Err(CapsuleError::UnexpectedEnd);
                 }
                 continue;
             }
 
-            if len > 0 {
-                let start = self.buf.len();
-                self.buf.resize(start + len, 0);
-                self.stream.read_exact(&mut self.buf[start..]).await?;
-            }
+            self.frame = len as usize;
             return Ok(true);
         }
     }
@@ -490,87 +480,6 @@ mod tests {
         let capsule = Capsule::Grease { num: u64::MAX };
         let mut buf = Vec::new();
         capsule.encode(&mut buf);
-    }
-
-    #[tokio::test]
-    async fn test_read_exact_consumption() {
-        let capsule = Capsule::CloseWebTransportSession {
-            code: 42,
-            reason: "bye".to_string(),
-        };
-        let mut wire = Vec::new();
-        capsule.encode(&mut wire);
-        let trailing = b"leftover";
-        wire.extend_from_slice(trailing);
-
-        let mut cursor = std::io::Cursor::new(wire);
-        let decoded = Capsule::read(&mut cursor).await.unwrap().unwrap();
-        assert_eq!(capsule, decoded);
-
-        let pos = cursor.position() as usize;
-        let remaining = &cursor.into_inner()[pos..];
-        assert_eq!(remaining, trailing);
-    }
-
-    #[tokio::test]
-    async fn test_read_roundtrip() {
-        let capsule = Capsule::CloseWebTransportSession {
-            code: 100,
-            reason: "test".to_string(),
-        };
-        let mut wire = Vec::new();
-        capsule.encode(&mut wire);
-
-        let mut cursor = std::io::Cursor::new(wire);
-        let decoded = Capsule::read(&mut cursor).await.unwrap().unwrap();
-        assert_eq!(capsule, decoded);
-    }
-
-    #[tokio::test]
-    async fn test_read_eof_returns_none() {
-        let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
-        let result = Capsule::read(&mut cursor).await.unwrap();
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_read_rejects_too_large() {
-        let mut wire = Vec::new();
-        VarInt::from_u64(0x2843).unwrap().encode(&mut wire); // type
-        VarInt::from_u64(MAX_FRAME_SIZE + 1)
-            .unwrap()
-            .encode(&mut wire); // too large
-
-        let mut cursor = std::io::Cursor::new(wire);
-        let err = Capsule::read(&mut cursor).await.unwrap_err();
-        assert!(matches!(err, CapsuleError::MessageTooLong));
-    }
-
-    #[tokio::test]
-    async fn test_read_truncated_payload() {
-        // CloseWebTransportSession needs at least 4 bytes for error code,
-        // but the stream is shorter than the declared length.
-        let mut wire = Vec::new();
-        VarInt::from_u64(0x2843).unwrap().encode(&mut wire);
-        VarInt::from_u32(100).encode(&mut wire); // claims 100 bytes
-        wire.extend_from_slice(b"short"); // only 5 bytes
-
-        let mut cursor = std::io::Cursor::new(wire);
-        let err = Capsule::read(&mut cursor).await.unwrap_err();
-        assert!(matches!(err, CapsuleError::UnexpectedEnd));
-    }
-
-    #[tokio::test]
-    async fn test_read_truncated_grease() {
-        // GREASE capsule type (0x17 = first grease value), claims 50 bytes, only 2 present.
-        let mut wire = Vec::new();
-        VarInt::from_u32(0x17).encode(&mut wire);
-        VarInt::from_u32(50).encode(&mut wire);
-        wire.extend_from_slice(b"ab");
-
-        let mut cursor = std::io::Cursor::new(wire);
-        let err = Capsule::read(&mut cursor).await.unwrap_err();
-        assert!(matches!(err, CapsuleError::UnexpectedEnd));
     }
 
     fn encode_capsule(c: &Capsule) -> Vec<u8> {

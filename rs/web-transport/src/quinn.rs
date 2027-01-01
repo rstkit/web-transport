@@ -7,48 +7,116 @@ pub use web_transport_quinn as quinn;
 pub use web_transport_quinn::CongestionControl;
 
 /// Create a [Client] that can be used to dial multiple [Session]s.
-#[derive(Default, Clone)]
+/// Build a client before cloning it to share its endpoints and configuration.
+#[derive(Default)]
 pub struct ClientBuilder {
     inner: quinn::ClientBuilder,
+    protocols: Vec<String>,
 }
 
 impl ClientBuilder {
+    /// Start with the default Quinn client options.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Use the supplied QUIC transport configuration instead of
+    /// [`quinn::default_transport_config`].
+    ///
+    /// Explicit congestion control overrides only its controller, regardless of
+    /// the order this method and [`Self::with_congestion_control`] are called.
+    pub fn with_transport_config(self, transport: quinn::quinn::TransportConfig) -> Self {
+        Self {
+            inner: self.inner.with_transport_config(transport),
+            ..self
+        }
     }
 
     /// Allow a lower latency congestion controller.
     pub fn with_congestion_control(self, cc: CongestionControl) -> Self {
         Self {
             inner: self.inner.with_congestion_control(cc),
+            ..self
         }
+    }
+
+    /// Advertise the application protocols (subprotocols) offered for negotiation.
+    ///
+    /// The server selects one of these, available afterwards via [`Session::protocol`].
+    pub fn with_protocols<I, S>(mut self, protocols: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.protocols = protocols
+            .into_iter()
+            .map(|p| p.as_ref().to_string())
+            .collect();
+        self
     }
 
     /// Accept the server's certificate hashes (sha256) instead of using a root CA.
     pub fn with_server_certificate_hashes(self, hashes: Vec<Vec<u8>>) -> Result<Client, Error> {
         Ok(Client {
             inner: self.inner.with_server_certificate_hashes(hashes)?,
+            protocols: self.protocols,
         })
     }
 
-    /// Accept certificates using root CAs.
+    /// Verify the server certificate with the operating system's trust store.
+    ///
+    /// See [`web_transport_quinn::ClientBuilder::with_system_roots`].
     pub fn with_system_roots(self) -> Result<Client, Error> {
         Ok(Client {
             inner: self.inner.with_system_roots()?,
+            protocols: self.protocols,
         })
     }
 }
 
 /// Used to dial multiple [Session]s.
+///
+/// On native targets, convert a configured [`quinn::Client`] with [`Client::from`]
+/// to preserve its endpoints, TLS and transport configuration.
 #[derive(Clone, Debug)]
 pub struct Client {
     inner: quinn::Client,
+    protocols: Vec<String>,
+}
+
+/// Wrap a configured native client without changing its endpoints or configuration.
+impl From<quinn::Client> for Client {
+    fn from(inner: quinn::Client) -> Self {
+        Self {
+            inner,
+            protocols: Vec::new(),
+        }
+    }
 }
 
 impl Client {
+    /// Replace the application protocols (subprotocols) offered by this native client.
+    ///
+    /// Conversion starts with no offers; an empty iterator clears them. Clones share
+    /// the native client, but retain independent offers. The server's selection is
+    /// available through [`Session::protocol`].
+    pub fn with_protocols<I, S>(mut self, protocols: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.protocols = protocols
+            .into_iter()
+            .map(|p| p.as_ref().to_string())
+            .collect();
+        self
+    }
+
     /// Connect to the server.
     pub async fn connect(&self, url: Url) -> Result<Session, Error> {
-        Ok(self.inner.connect(url).await?.into())
+        let request =
+            quinn::proto::ConnectRequest::new(url).with_protocols(self.protocols.iter().cloned());
+        Ok(self.inner.connect(request).await?.into())
     }
 }
 
@@ -56,8 +124,8 @@ impl Client {
 ///
 /// NOTE: This is not supported in the WASM runtime, as browsers are clients.
 ///
-/// Use a [web_transport_quinn::ServerBuilder] to create a [web_transport_quinn::Server] and then [Into<Server>].
-/// Alternatively, establish a [web_transport_quinn::Session] directly and then [Into<Session>].
+/// Use a [web_transport_quinn::ServerBuilder] to create a [web_transport_quinn::Server] and then `Into<Server>`.
+/// Alternatively, establish a [web_transport_quinn::Session] directly and then `Into<Session>`.
 pub struct Server {
     inner: quinn::Server,
 }
@@ -81,8 +149,9 @@ impl Server {
 
 /// A WebTransport Session, able to accept/create streams and send/recv datagrams.
 ///
-/// The session can be cloned to create multiple handles, which is which no method is &mut.
-/// The session will be closed with on drop.
+/// Clones share the connection. Dropping the final Session handle closes it immediately,
+/// even if streams remain. An explicit [`Self::close`] already in progress retains its
+/// bounded graceful close.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Session {
     inner: quinn::Session,
@@ -141,7 +210,7 @@ impl Session {
         Ok(self.inner.read_datagram().await?)
     }
 
-    /// Close the connection immediately with a code and reason.
+    /// Close with a code and reason, attempting graceful capsule delivery within a bounded timeout.
     pub fn close(&self, code: u32, reason: &str) {
         self.inner.close(code, reason.as_bytes())
     }
@@ -151,14 +220,23 @@ impl Session {
         self.inner.closed().await.into()
     }
 
-    /// Return the URL used to create the session.
-    pub fn url(&self) -> &Url {
-        &self.inner.request().url
+    /// Return the URL used to create the session, or `None` for a raw QUIC
+    /// session established without an HTTP/3 CONNECT request.
+    pub fn url(&self) -> Option<&Url> {
+        self.inner.request().map(|request| &request.url)
+    }
+
+    /// Return the HTTP/3 CONNECT response and its headers, or `None` for raw QUIC.
+    pub fn response(&self) -> Option<&quinn::proto::ConnectResponse> {
+        self.inner.response()
     }
 
     /// Return the application protocol used to create the session.
+    ///
+    /// For a WebTransport session this is the negotiated subprotocol; for a raw QUIC
+    /// session it is the negotiated ALPN.
     pub fn protocol(&self) -> Option<&str> {
-        self.inner.response().protocol.as_deref()
+        self.inner.protocol()
     }
 }
 
@@ -199,7 +277,7 @@ impl SendStream {
 
     /// Set the stream's priority.
     ///
-    /// Streams with lower values will be sent first, but are not guaranteed to arrive first.
+    /// Streams with higher values will be sent first, but are not guaranteed to arrive first.
     pub fn set_priority(&mut self, order: i32) {
         self.inner.set_priority(order).ok();
     }
@@ -219,16 +297,13 @@ impl SendStream {
         Ok(())
     }
 
-    /// Block until the stream is closed by either side.
-    ///
-    /// This returns a (potentially truncated) u8 because that's what the WASM implementation returns.
-    // TODO this should be &self but requires modifying quinn.
-    pub async fn closed(&mut self) -> Result<Option<u8>, Error> {
-        match self.inner.stopped().await {
-            Ok(None) => Ok(None),
-            Ok(Some(code)) => Ok(Some(code as u8)),
-            Err(e) => Err(Error::Session(e)),
-        }
+    /// Return the peer's stop code, `None` on completion, or an error for an invalid code.
+    pub async fn closed(&mut self) -> Result<Option<u32>, Error> {
+        Ok(self
+            .inner
+            .stopped()
+            .await
+            .map_err(quinn::WriteError::from)?)
     }
 }
 
@@ -279,17 +354,14 @@ impl RecvStream {
         self.inner.stop(code).ok();
     }
 
-    /// Block until the stream has been closed and return the error code, if any.
-    ///
-    /// This returns a (potentially truncated) u8 because that's what the WASM implementation returns.
-    /// web-transport-quinn returns a u32 because that's what the specification says.
-    // TODO Validate the correct behavior.
-    pub async fn closed(&mut self) -> Result<Option<u8>, Error> {
-        match self.inner.received_reset().await {
-            Ok(None) => Ok(None),
-            Ok(Some(code)) => Ok(Some(code as u8)),
-            Err(e) => Err(Error::Session(e)),
-        }
+    /// Return the peer's reset code or an error for an invalid code.
+    /// A clean finish or local [`Self::stop`] can return `None`.
+    pub async fn closed(&mut self) -> Result<Option<u32>, Error> {
+        Ok(self
+            .inner
+            .received_reset()
+            .await
+            .map_err(quinn::ReadError::from)?)
     }
 }
 
@@ -299,20 +371,25 @@ impl RecvStream {
 /// TODO This interface is currently not generic.
 #[derive(Debug, thiserror::Error, Clone)]
 pub enum Error {
-    #[error("session error: {0}")]
+    /// An operation on an established session failed.
+    #[error("session error")]
     Session(#[from] quinn::SessionError),
 
-    #[error("server error: {0}")]
+    /// The server could not establish or respond to a session request.
+    #[error("server error")]
     Server(#[from] quinn::ServerError),
 
-    #[error("client error: {0}")]
+    /// Client configuration or connection setup failed.
+    #[error("client error")]
     Client(#[from] quinn::ClientError),
 
-    #[error("write error: {0}")]
-    Write(quinn::WriteError),
+    /// Writing to a stream failed.
+    #[error("write error")]
+    Write(#[source] quinn::WriteError),
 
-    #[error("read error: {0}")]
-    Read(quinn::ReadError),
+    /// Reading from a stream failed.
+    #[error("read error")]
+    Read(#[source] quinn::ReadError),
 }
 
 impl From<quinn::WriteError> for Error {
@@ -329,5 +406,41 @@ impl From<quinn::ReadError> for Error {
             quinn::ReadError::SessionError(e) => Error::Session(e),
             e => Error::Read(e),
         }
+    }
+}
+
+impl Error {
+    /// Return the peer's CONNECT rejection response, including repeated headers (native only).
+    pub fn response(&self) -> Option<&quinn::proto::ConnectResponse> {
+        match self {
+            Self::Client(quinn::ClientError::HttpError(quinn::ConnectError::ErrorStatus(
+                response,
+            ))) => Some(response),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn rejection_response_survives_router_error() {
+        let response = quinn::proto::ConnectResponse::new(quinn::http::StatusCode::FORBIDDEN)
+            .with_header(
+                quinn::http::header::SET_COOKIE,
+                quinn::http::HeaderValue::from_static("a=1"),
+            )
+            .with_header(
+                quinn::http::header::SET_COOKIE,
+                quinn::http::HeaderValue::from_static("b=2"),
+            );
+        let error = Error::from(quinn::ClientError::HttpError(
+            quinn::ConnectError::ErrorStatus(Box::new(response)),
+        ));
+        let response = error.response().unwrap();
+        assert_eq!(response.status, quinn::http::StatusCode::FORBIDDEN);
+        assert_eq!(response.headers.get_all("set-cookie").iter().count(), 2);
     }
 }

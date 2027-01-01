@@ -283,8 +283,15 @@ async def test_server_close_all_connections(
         async def server_side() -> None:
             request = await server.accept()
             assert request is not None
-            await request.accept()
+            session = await request.accept()
+            assert session.close_reason is None
+            # accept() returns once the 200 is queued, not delivered, and
+            # closing the endpoint discards queued data. The browser opens this
+            # stream only after `ready`, so it proves the 200 arrived.
+            recv = await session.accept_uni()
+            await recv.read()
             server.close()
+            await session.wait_closed()
 
         setup = _webtransport_connect_js(port, hash_b64)
         async with asyncio.TaskGroup() as tg:
@@ -293,6 +300,10 @@ async def test_server_close_all_connections(
                 {setup}
                 const transport = new WebTransport(url, transportOptions);
                 await transport.ready;
+                // The server closes on seeing this stream's FIN, which can
+                // reach us before the stream's close() settles and reject it.
+                await writeAllString(await transport.createUnidirectionalStream(), "ready")
+                    .catch(() => {{}});
                 try {{
                     await transport.closed;
                     return {{ closed: true }};
@@ -912,9 +923,10 @@ async def test_server_close_interrupts_client_write(
                 const writer = stream.writable.getWriter();
                 await writer.write(new Uint8Array([1]));
                 try {
-                    for (let i = 0; i < 100; i++) {
+                    // 64 MiB outlasts any flow-control window, so the loop
+                    // ends only when the server's close rejects a write.
+                    for (let i = 0; i < 65536; i++) {
                         await writer.write(new Uint8Array(1024));
-                        await new Promise(r => setTimeout(r, 10));
                     }
                     return { interrupted: false };
                 } catch (e) {
@@ -938,7 +950,9 @@ async def test_server_close_interrupts_client_accept_bi(
             assert request is not None
             session = await request.accept()
             async with session:
-                await asyncio.sleep(0.1)
+                # The browser signals once its accept is pending.
+                recv = await session.accept_uni()
+                assert await recv.read() == b"waiting"
                 session.close(0, "")
 
         async with asyncio.TaskGroup() as tg:
@@ -948,8 +962,12 @@ async def test_server_close_interrupts_client_accept_bi(
                 hash_b64,
                 """
                 const reader = transport.incomingBidirectionalStreams.getReader();
+                const next = reader.read();
+                const signal = await transport.createUnidirectionalStream();
+                // The server closes on receipt, so this write may still be pending then.
+                writeAllString(signal, "waiting").catch(() => {});
                 try {
-                    const { done } = await reader.read();
+                    const { done } = await next;
                     return { ended: done };
                 } catch (e) {
                     return { ended: true, error: e.toString() };
@@ -972,7 +990,9 @@ async def test_server_close_interrupts_client_accept_uni(
             assert request is not None
             session = await request.accept()
             async with session:
-                await asyncio.sleep(0.1)
+                # The browser signals once its accept is pending.
+                _send, recv = await session.accept_bi()
+                assert await recv.read() == b"waiting"
                 session.close(0, "")
 
         async with asyncio.TaskGroup() as tg:
@@ -982,8 +1002,12 @@ async def test_server_close_interrupts_client_accept_uni(
                 hash_b64,
                 """
                 const reader = transport.incomingUnidirectionalStreams.getReader();
+                const next = reader.read();
+                const signal = await transport.createBidirectionalStream();
+                // The server closes on receipt, so this write may still be pending then.
+                writeAllString(signal.writable, "waiting").catch(() => {});
                 try {
-                    const { done } = await reader.read();
+                    const { done } = await next;
                     return { ended: done };
                 } catch (e) {
                     return { ended: true, error: e.toString() };

@@ -7,19 +7,134 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.5.2](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.5.1...web-transport-wasm-v0.5.2) - 2025-09-03
+## [0.9.1](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.9.0...web-transport-wasm-v0.9.1) - 2026-12-27
 
 ### Other
 
-- Rename the repo. ([#94](https://github.com/moq-dev/web-transport/pull/94))
-- Add web-transport-trait and web-transport-ws ([#89](https://github.com/moq-dev/web-transport/pull/89))
-# Changelog
-All notable changes to this project will be documented in this file.
+- update Cargo.toml dependencies
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.9.0](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.8.10...web-transport-wasm-v0.9.0) - 2026-12-25
 
-## [Unreleased]
+### Fixed
+
+- ship license files in published crates ([#690](https://github.com/moq-dev/web-transport/pull/690))
+
+### Other
+
+- *(release)* stop publishing qmux and fix the changelogs ([#720](https://github.com/moq-dev/web-transport/pull/720))
+- Document exported APIs and enforce coverage in Rust, TypeScript and Python ([#668](https://github.com/moq-dev/web-transport/pull/668))
+- [**breaking**] trim public APIs and bound whole-stream reads ([#662](https://github.com/moq-dev/web-transport/pull/662))
+- audit the code ([#579](https://github.com/moq-dev/web-transport/pull/579))
+- audit dependencies ([#622](https://github.com/moq-dev/web-transport/pull/622))
+- run no checks on pull requests ([#595](https://github.com/moq-dev/web-transport/pull/595))
+
+### Changed
+
+- [**breaking**] Pass a byte limit to `generic::RecvStream::read_all` and handle
+  `generic::ReadAllError::{TooLong, Read}`.
+
+## [0.8.10](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.8.9...web-transport-wasm-v0.8.10) - 2026-11-23
+
+### Other
+
+- update Cargo.toml dependencies
+
+## [0.8.9](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.8.8...web-transport-wasm-v0.8.9) - 2026-11-23
+
+### Other
+
+- Document package and backend selection ([#501](https://github.com/moq-dev/web-transport/pull/501))
+- *(deps)* bump the cargo group across 1 directory with 3 updates ([#468](https://github.com/moq-dev/web-transport/pull/468))
+- *(deps-dev)* bump the bun group across 1 directory with 4 updates ([#505](https://github.com/moq-dev/web-transport/pull/505))
+
+## [0.8.8](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.8.7...web-transport-wasm-v0.8.8) - 2026-11-03
+
+### Other
+
+- update Cargo.toml dependencies
+
+## [0.8.7](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.8.6...web-transport-wasm-v0.8.7) - 2026-10-24
+
+### Other
+
+- update Cargo.toml dependencies
+
+## [0.8.6](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.8.5...web-transport-wasm-v0.8.6) - 2026-10-23
+
+### Fixed
+
+- *(wasm)* catch synchronous stream-open exceptions ([#459](https://github.com/moq-dev/web-transport/pull/459))
+
+## [0.8.5](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.8.4...web-transport-wasm-v0.8.5) - 2026-10-22
+
+### Other
+
+- Run WASM browser regressions in Chromium CI ([#454](https://github.com/moq-dev/web-transport/pull/454))
+- Terminate datagram sends on clean browser writer closure ([#449](https://github.com/moq-dev/web-transport/pull/449))
+
+## [0.8.4](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.8.3...web-transport-wasm-v0.8.4) - 2026-10-20
+
+### Other
+
+- update Cargo.toml dependencies
+
+## [0.8.3](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.8.2...web-transport-wasm-v0.8.3) - 2026-10-14
+
+### Other
+
+- update Cargo.toml dependencies
+
+## [0.8.2](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.8.1...web-transport-wasm-v0.8.2) - 2026-10-06
+
+### Other
+
+- update Cargo.toml dependencies
+
+## [0.8.1](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.8.0...web-transport-wasm-v0.8.1) - 2026-10-02
+
+### Other
+
+- update Cargo.toml dependencies
+
+## [0.8.0](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.7.0...web-transport-wasm-v0.8.0) - 2026-09-27
+
+### Other
+
+- update Cargo.toml dependencies
+
+## [0.6.0](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.5.10...web-transport-wasm-v0.6.0) - 2026-08-20
+
+### Added
+
+- *(wasm)* set waitUntilAvailable when opening streams ([#370](https://github.com/moq-dev/web-transport/pull/370))
+
+### Fixed
+
+- *(wasm)* report None when no subprotocol was negotiated ([#381](https://github.com/moq-dev/web-transport/pull/381))
+- *(wasm)* resubscribe to ready instead of waiting on closed ([#374](https://github.com/moq-dev/web-transport/pull/374))
+- *(wasm)* set rustdocflags so cargo doc and doctests compile ([#373](https://github.com/moq-dev/web-transport/pull/373))
+
+### Other
+
+- *(wasm)* [**breaking**] implement the poll traits natively ([#369](https://github.com/moq-dev/web-transport/pull/369))
+
+## [0.5.10](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.5.9...web-transport-wasm-v0.5.10) - 2026-07-22
+
+### Added
+
+- *(wasm)* fail with a clear error when web_sys_unstable_apis is unset ([#336](https://github.com/moq-dev/web-transport/pull/336))
+
+## [0.5.9](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.5.8...web-transport-wasm-v0.5.9) - 2026-07-15
+
+### Fixed
+
+- *(wasm)* send datagrams via createWritable(), not deprecated .writable ([#315](https://github.com/moq-dev/web-transport/pull/315))
+
+## [0.5.8](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.5.7...web-transport-wasm-v0.5.8) - 2026-06-14
+
+### Added
+
+- *(wasm)* advertise subprotocols for negotiation ([#253](https://github.com/moq-dev/web-transport/pull/253))
 
 ## [0.5.7](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.5.6...web-transport-wasm-v0.5.7) - 2026-04-07
 
@@ -55,6 +170,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Make traits compatible with WASM ([#107](https://github.com/moq-dev/web-transport/pull/107))
 - Add impl Clone for Client ([#104](https://github.com/moq-dev/web-transport/pull/104))
 - Check all feature combinations ([#102](https://github.com/moq-dev/web-transport/pull/102))
+
+## [0.5.2](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.5.1...web-transport-wasm-v0.5.2) - 2025-09-03
+
+### Other
+
+- Rename the repo. ([#94](https://github.com/moq-dev/web-transport/pull/94))
+- Add web-transport-trait and web-transport-ws ([#89](https://github.com/moq-dev/web-transport/pull/89))
 
 ## [0.5.1](https://github.com/moq-dev/web-transport/compare/web-transport-wasm-v0.5.0...web-transport-wasm-v0.5.1) - 2025-06-02
 

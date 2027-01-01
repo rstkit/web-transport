@@ -10,6 +10,13 @@
 //! The latter includes the WebTransport request-response handshake, through which a request target and headers can
 //! be set.
 //!
+//! # TLS provider
+//!
+//! Configure caller-created endpoints with [`crypto::default_provider`], which uses
+//! the installed rustls provider or falls back to rind.
+//! No provider is installed globally. See [`crypto`] for endpoint setup.
+//! The default features are `metrics` and `portmapper`. Enable `qlog` for QUIC logs.
+//!
 //! # Limitations
 //!
 //! WebTransport is able to be pooled with HTTP/3 and multiple WebTransport sessions.
@@ -22,8 +29,11 @@
 //! [iroh documentation]: https://docs.rs/iroh/latest/iroh/
 //! [connections]: https://docs.rs/iroh/latest/iroh/endpoint/struct.Connection.html
 
+#![warn(missing_docs)]
+
 mod client;
 mod connect;
+pub mod crypto;
 mod error;
 mod recv;
 mod send;

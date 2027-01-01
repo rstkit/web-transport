@@ -1,24 +1,26 @@
-use crate::{ez, h3, ClientError, RecvStream, SendStream, SessionError};
+use crate::{ez, h3, waiters::Parked, ClientError, RecvStream, SendStream, SessionError};
 
 use bytes::{Bytes, BytesMut};
-use futures::{ready, stream::FuturesUnordered, Stream, StreamExt};
+use futures::{stream::FuturesUnordered, Stream, StreamExt};
+use kio::{Bridge, Waiter};
 use web_transport_proto::{ConnectRequest, ConnectResponse, Frame, StreamUni, VarInt};
 
 use std::{
-    future::{poll_fn, Future},
+    future::Future,
     io::Cursor,
     pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll},
+    sync::{Arc, OnceLock},
+    task::{ready, Context, Poll},
 };
 
-// "conn" in ascii; if you see this then close(code)
+// "cnno" in ascii; if you see this then close(code)
 // hex: 0x636E6E6F, or 0x52E50ACE926F as an HTTP error code
 // decimal: 1668181615, or 91143682298479 as an HTTP error code
 const DROP_CODE: u64 = web_transport_proto::error_to_http3(0x636E6E6F);
 
 struct ConnectionDrop {
     conn: ez::Connection,
+    reader: Option<tokio::task::AbortHandle>,
 }
 
 impl Drop for ConnectionDrop {
@@ -26,6 +28,10 @@ impl Drop for ConnectionDrop {
         if !self.conn.is_closed() {
             tracing::warn!("connection dropped without calling `close`");
             self.conn.close(DROP_CODE, "connection dropped");
+        }
+
+        if let Some(reader) = &self.reader {
+            reader.abort();
         }
     }
 }
@@ -36,33 +42,105 @@ impl Drop for ConnectionDrop {
 ///   1. Each stream starts with a few bytes identifying the stream type and session ID.
 ///   2. Error codes are encoded with the session ID, so they aren't full QUIC error codes.
 ///   3. Stream IDs may have gaps in them, used by HTTP/3 transparent to the application.
+///
+/// Clones share ownership of the session. Dropping the final `Connection` initiates
+/// immediate closure, including raw QUIC sessions. Streams and underlying
+/// [`ez::Connection`] handles do not keep the session alive. Call
+/// [`close`](Self::close) first to choose the close code and reason.
 #[derive(Clone)]
 pub struct Connection {
     conn: ez::Connection,
 
-    // Dropped when all references are dropped.
-    #[allow(dead_code)]
-    drop: Arc<ConnectionDrop>,
+    // Shared only by frontend clones, never by background tasks or streams.
+    _drop: Arc<ConnectionDrop>,
 
     // The session ID, as determined by the stream ID of the connect request.
     session_id: Option<VarInt>,
 
-    // The accept logic is stateful, so use an Arc<Mutex> to share it.
-    accept: Option<Arc<Mutex<SessionAccept>>>,
+    accept: Option<Arc<SessionAccept>>,
 
     // Cache the headers in front of each stream we open.
     header_uni: Vec<u8>,
     header_bi: Vec<u8>,
-    #[allow(unused)]
     header_datagram: Vec<u8>,
 
-    // Keep a reference to the settings and connect stream to avoid closing them until dropped.
-    #[allow(dead_code)]
-    settings: Option<Arc<h3::Settings>>,
+    // Held only so our control stream stays open until dropped.
+    _control: Option<Arc<ez::SendStream>>,
 
     // The request and response that were sent and received.
-    request: ConnectRequest,
-    response: ConnectResponse,
+    // Both are None for a raw QUIC session.
+    request: Option<ConnectRequest>,
+    response: Option<ConnectResponse>,
+
+    // The ALPN negotiated by the QUIC handshake, for raw QUIC sessions. Quiche only
+    // exposes it as an allocating `alpn()` call, so `protocol()` has nothing in the
+    // connection to borrow from and needs somewhere to keep the result.
+    //
+    // Resolved on first read rather than at construction: `raw()` accepts any
+    // connection, including one whose handshake has not completed and so has no ALPN
+    // yet. Only a successful read is latched, so an early call cannot pin `None` for
+    // the life of the session. Shared across clones.
+    //
+    // Unused by HTTP/3 sessions, which read the subprotocol out of the response.
+    alpn: Arc<OnceLock<String>>,
+
+    // Opening a stream is two steps — take the stream, then write the WebTransport
+    // header — so a `Pending` in the middle has to resume rather than start over.
+    //
+    // A plain state machine, not a retained future: `ez` exposes every step as a
+    // `poll_*`, so there is nothing to box. Per-clone, matching the poll trait's
+    // "clone the session for concurrency".
+    open_uni: OpenUni,
+    open_bi: OpenBi,
+
+    // Both `SessionAccept` and `ez` hold their waiters weakly, so the handle this clone
+    // registered with has to outlive the poll that made it: one cell per operation,
+    // per-clone, like the state above.
+    parked_accept_uni: Parked,
+    parked_accept_bi: Parked,
+    parked_open_uni: Parked,
+    parked_open_bi: Parked,
+    parked_recv_datagram: Parked,
+    parked_closed: Parked,
+}
+
+/// Where an in-progress `poll_open_uni` got to.
+#[derive(Default)]
+enum OpenUni {
+    #[default]
+    Idle,
+    /// Stream taken, header partially written.
+    Header { send: ez::SendStream, offset: usize },
+}
+
+/// Where an in-progress `poll_open_bi` got to.
+#[derive(Default)]
+enum OpenBi {
+    #[default]
+    Idle,
+    /// Streams taken, header partially written. Boxed because a stream pair is
+    /// several times larger than `Idle`, which every session clone carries.
+    Header(Box<OpenBiHeader>),
+}
+
+struct OpenBiHeader {
+    send: ez::SendStream,
+    recv: ez::RecvStream,
+    offset: usize,
+}
+
+impl Clone for OpenUni {
+    /// A clone starts idle; the operation in flight stays with the handle that
+    /// started it.
+    fn clone(&self) -> Self {
+        Self::Idle
+    }
+}
+
+impl Clone for OpenBi {
+    fn clone(&self) -> Self {
+        Self::Idle
+    }
 }
 
 impl Connection {
@@ -86,43 +164,58 @@ impl Connection {
         let mut header_datagram = Vec::new();
         session_id.encode(&mut header_datagram);
 
-        // Accept logic is stateful, so use an Arc<Mutex> to share it.
         let accept = SessionAccept::new(conn.clone(), session_id);
 
-        let drop = Arc::new(ConnectionDrop { conn: conn.clone() });
+        tracing::debug!(request = ?connect.request, "WebTransport connection established");
+        let request = connect.request.clone();
+        let response = connect.response.clone();
 
-        let this = Self {
+        // The capsule reader owns transport handles, never frontend ownership.
+        // Every end of the capsule reader closes the connection, which ends the discard too.
+        let reader = tokio::spawn(futures::future::join(
+            Self::run_closed(conn.clone(), connect),
+            discard(settings.recv),
+        ));
+        let drop = Arc::new(ConnectionDrop {
+            conn: conn.clone(),
+            reader: Some(reader.abort_handle()),
+        });
+
+        Self {
             conn,
-            drop,
-            accept: Some(Arc::new(Mutex::new(accept))),
+            _drop: drop,
+            accept: Some(Arc::new(accept)),
             session_id: Some(session_id),
             header_uni,
             header_bi,
             header_datagram,
-            request: connect.request.clone(),
-            response: connect.response.clone(),
-            settings: Some(Arc::new(settings)),
-        };
-
-        // Run a background task to check if the connect stream is closed.
-        tokio::spawn(this.clone().run_closed(connect));
-
-        tracing::debug!(url = %this.request().url, "WebTransport connection established");
-
-        this
+            request: Some(request),
+            response: Some(response),
+            alpn: Default::default(),
+            _control: Some(Arc::new(settings.send)),
+            open_uni: OpenUni::Idle,
+            open_bi: OpenBi::Idle,
+            parked_accept_uni: Parked::default(),
+            parked_accept_bi: Parked::default(),
+            parked_open_uni: Parked::default(),
+            parked_open_bi: Parked::default(),
+            parked_recv_datagram: Parked::default(),
+            parked_closed: Parked::default(),
+        }
     }
 
     // Keep reading from the control stream until it's closed.
-    async fn run_closed(self, mut connect: h3::Connected) {
+    async fn run_closed(conn: ez::Connection, mut connect: h3::Connected) {
+        let mut reader = web_transport_proto::Http3CapsuleReader::new(&mut connect.recv);
         loop {
-            match web_transport_proto::Capsule::read(&mut connect.recv).await {
+            match reader.read().await {
                 Ok(Some(web_transport_proto::Capsule::CloseWebTransportSession {
                     code,
                     reason,
                 })) => {
                     // TODO We shouldn't be closing the QUIC connection with the same error.
                     // Instead, we should return it to the application.
-                    self.close(code, &reason);
+                    conn.close(web_transport_proto::error_to_http3(code), &reason);
                     return;
                 }
                 Ok(Some(web_transport_proto::Capsule::Grease { .. })) => {}
@@ -130,11 +223,14 @@ impl Connection {
                     tracing::warn!("unknown capsule: type={typ} size={}", payload.len());
                 }
                 Ok(None) => {
-                    // Stream closed without capsule
+                    conn.close(web_transport_proto::error_to_http3(0), "");
                     return;
                 }
                 Err(_) => {
-                    self.close(500, "capsule error");
+                    if !conn.is_closed() {
+                        // H3_MESSAGE_ERROR: the CONNECT stream did not contain valid capsules.
+                        conn.close(0x10e, "invalid CONNECT capsule stream");
+                    }
                     return;
                 }
             }
@@ -152,7 +248,8 @@ impl Connection {
         let settings = h3::Settings::connect(&conn).await?;
 
         // Send the HTTP/3 CONNECT request.
-        let connect = h3::Connected::open(&conn, request).await?;
+        let connect =
+            h3::Connected::open(&conn, request.into().with_peer_settings(&settings.peer)).await?;
 
         // Return the resulting session with a reference to the control/connect streams.
         // If either stream is closed, then the session will be closed, so we need to keep them around.
@@ -167,7 +264,9 @@ impl Connection {
     /// Returns a [RecvStream] that can be used to read data from the stream.
     pub async fn accept_uni(&self) -> Result<RecvStream, SessionError> {
         if let Some(accept) = &self.accept {
-            poll_fn(|cx| accept.lock().unwrap().poll_accept_uni(cx)).await
+            // `kio::wait` owns the waiter, so dropping this future — a `timeout` that
+            // expires, say — also drops its registration in `SessionAccept`.
+            kio::wait(|waiter| accept.poll_accept_uni(waiter)).await
         } else {
             self.conn
                 .accept_uni()
@@ -183,7 +282,7 @@ impl Connection {
     /// Returns a ([SendStream], [RecvStream]) pair for sending and receiving data.
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream), SessionError> {
         if let Some(accept) = &self.accept {
-            poll_fn(|cx| accept.lock().unwrap().poll_accept_bi(cx)).await
+            kio::wait(|waiter| accept.poll_accept_bi(waiter)).await
         } else {
             self.conn
                 .accept_bi()
@@ -227,12 +326,17 @@ impl Connection {
     /// peer over the connection.
     /// It waits for a datagram to become available and returns the received bytes.
     pub async fn read_datagram(&self) -> Result<Bytes, SessionError> {
-        let mut datagram = self
+        let datagram = self
             .conn
             .read_datagram()
             .await
             .map_err(SessionError::from)?;
 
+        self.strip_datagram_header(datagram)
+    }
+
+    /// Validate and remove the session ID a WebTransport datagram carries.
+    fn strip_datagram_header(&self, mut datagram: Bytes) -> Result<Bytes, SessionError> {
         let mut cursor = Cursor::new(&datagram);
 
         if let Some(session_id) = self.session_id {
@@ -244,9 +348,7 @@ impl Connection {
         }
 
         // Return the datagram without the session ID.
-        let datagram = datagram.split_off(cursor.position() as usize);
-
-        Ok(datagram)
+        Ok(datagram.split_off(cursor.position() as usize))
     }
 
     /// Sends an application datagram to the remote peer.
@@ -304,36 +406,114 @@ impl Connection {
         self.conn.closed().await.into()
     }
 
-    /// Create a new session from a raw QUIC connection and a URL.
+    /// Create a new session from a raw QUIC connection.
     ///
-    /// This is used to pretend like a QUIC connection is a WebTransport session.
-    /// It's a hack, but it makes it much easier to support WebTransport and raw QUIC simultaneously.
-    pub fn raw(
-        conn: ez::Connection,
-        request: impl Into<ConnectRequest>,
-        response: impl Into<ConnectResponse>,
-    ) -> Self {
-        let drop = Arc::new(ConnectionDrop { conn: conn.clone() });
+    /// This is used to pretend like a QUIC connection is a WebTransport session,
+    /// making it easier to support WebTransport and raw QUIC simultaneously.
+    ///
+    /// There is no HTTP/3 exchange, so [`Self::request`] and [`Self::response`] both
+    /// return `None`. [`Self::protocol`] reports the ALPN negotiated by the QUIC
+    /// handshake, read from `conn` on demand.
+    pub fn raw(conn: ez::Connection) -> Self {
+        let drop = Arc::new(ConnectionDrop {
+            conn: conn.clone(),
+            reader: None,
+        });
+
         Self {
             conn,
-            drop,
+            _drop: drop,
             session_id: None,
             header_uni: Default::default(),
             header_bi: Default::default(),
             header_datagram: Default::default(),
             accept: None,
-            settings: None,
-            request: request.into(),
-            response: response.into(),
+            _control: None,
+            request: None,
+            response: None,
+            alpn: Default::default(),
+            open_uni: OpenUni::Idle,
+            open_bi: OpenBi::Idle,
+            parked_accept_uni: Parked::default(),
+            parked_accept_bi: Parked::default(),
+            parked_open_uni: Parked::default(),
+            parked_open_bi: Parked::default(),
+            parked_recv_datagram: Parked::default(),
+            parked_closed: Parked::default(),
         }
     }
 
-    pub fn request(&self) -> &ConnectRequest {
-        &self.request
+    /// Returns the [`ConnectRequest`] if this session was established over HTTP/3,
+    /// or `None` for a raw QUIC session.
+    pub fn request(&self) -> Option<&ConnectRequest> {
+        self.request.as_ref()
     }
 
-    pub fn response(&self) -> &ConnectResponse {
-        &self.response
+    /// Returns the [`ConnectResponse`] if this session was established over HTTP/3,
+    /// or `None` for a raw QUIC session.
+    pub fn response(&self) -> Option<&ConnectResponse> {
+        self.response.as_ref()
+    }
+
+    /// Returns the application protocol negotiated for this session.
+    ///
+    /// For an HTTP/3 session this is the subprotocol the server selected via
+    /// `WT-Available-Protocols`; for a raw QUIC session it is the negotiated ALPN.
+    /// `None` if neither was negotiated, the ALPN is not valid UTF-8, or the raw
+    /// connection is still handshaking.
+    pub fn protocol(&self) -> Option<&str> {
+        if let Some(response) = &self.response {
+            return response.protocol.as_deref();
+        }
+
+        if let Some(alpn) = self.alpn.get() {
+            return Some(alpn);
+        }
+
+        // Latch only a successful read, so a call made while the connection is still
+        // handshaking cannot pin `None` for the life of the session.
+        let alpn = String::from_utf8(self.conn.alpn()?).ok()?;
+        Some(self.alpn.get_or_init(|| alpn))
+    }
+
+    /// Returns the most recent connection statistics snapshot.
+    pub fn stats(&self) -> ez::ConnectionStats {
+        self.conn.stats()
+    }
+}
+
+impl web_transport_trait::Stats for ez::ConnectionStats {
+    fn bytes_sent(&self) -> Option<u64> {
+        Some(self.bytes_sent)
+    }
+
+    fn bytes_received(&self) -> Option<u64> {
+        Some(self.bytes_received)
+    }
+
+    fn bytes_lost(&self) -> Option<u64> {
+        Some(self.bytes_lost)
+    }
+
+    fn packets_sent(&self) -> Option<u64> {
+        Some(self.packets_sent)
+    }
+
+    fn packets_received(&self) -> Option<u64> {
+        Some(self.packets_received)
+    }
+
+    fn packets_lost(&self) -> Option<u64> {
+        Some(self.packets_lost)
+    }
+
+    fn rtt(&self) -> Option<std::time::Duration> {
+        self.rtt
+    }
+
+    /// Returns [`ez::ConnectionStats::send_rate`], with its controller-specific limits.
+    fn estimated_send_rate(&self) -> Option<u64> {
+        self.send_rate
     }
 }
 
@@ -371,7 +551,7 @@ impl web_transport_trait::Session for Connection {
     }
 
     fn protocol(&self) -> Option<&str> {
-        self.response().protocol.as_deref()
+        Self::protocol(self)
     }
 
     fn close(&self, code: u32, reason: &str) {
@@ -381,35 +561,55 @@ impl web_transport_trait::Session for Connection {
     async fn closed(&self) -> SessionError {
         self.closed().await
     }
+
+    fn stats(&self) -> impl web_transport_trait::Stats {
+        self.conn.stats()
+    }
+}
+
+// Bridge registers each caller before polling and defers inline wakes until unlock.
+// A stream or an error also lets the other callers retry, even without a driver wake.
+fn poll_accept<S, T>(
+    bridge: &Bridge<S>,
+    waiter: &Waiter,
+    poll: impl FnOnce(&mut S, &mut Context<'_>) -> Poll<T>,
+) -> Poll<T> {
+    bridge.poll(waiter, |state, cx| {
+        let result = poll(state, cx);
+        if result.is_ready() {
+            cx.waker().wake_by_ref();
+        }
+        result
+    })
 }
 
 // Type aliases just so clippy doesn't complain about the complexity.
 type AcceptUni = dyn Stream<Item = Result<ez::RecvStream, ez::ConnectionError>> + Send;
 type AcceptBi =
     dyn Stream<Item = Result<(ez::SendStream, ez::RecvStream), ez::ConnectionError>> + Send;
-type PendingUni = dyn Future<Output = Result<(StreamUni, ez::RecvStream), SessionError>> + Send;
+type PendingUni = dyn Future<Output = Result<Option<ez::RecvStream>, SessionError>> + Send;
 type PendingBi =
     dyn Future<Output = Result<Option<(ez::SendStream, ez::RecvStream)>, SessionError>> + Send;
 
-// Logic just for accepting streams, which is annoying because of the stream header.
-pub struct SessionAccept {
+// Decode headers concurrently so one stalled stream cannot block later arrivals.
+struct SessionAccept {
     session_id: VarInt,
+    uni: Bridge<Uni>,
+    bi: Bridge<Bi>,
+}
 
-    // We also need to keep a reference to the qpack streams if the endpoint (incorrectly) creates them.
-    // Again, this is just so they don't get closed until we drop the session.
-    qpack_encoder: Option<ez::RecvStream>,
-    qpack_decoder: Option<ez::RecvStream>,
+struct Uni {
+    incoming: Pin<Box<AcceptUni>>,
+    pending: FuturesUnordered<Pin<Box<PendingUni>>>,
+}
 
-    accept_uni: Pin<Box<AcceptUni>>,
-    accept_bi: Pin<Box<AcceptBi>>,
-
-    // Keep track of work being done to read/write the WebTransport stream header.
-    pending_uni: FuturesUnordered<Pin<Box<PendingUni>>>,
-    pending_bi: FuturesUnordered<Pin<Box<PendingBi>>>,
+struct Bi {
+    incoming: Pin<Box<AcceptBi>>,
+    pending: FuturesUnordered<Pin<Box<PendingBi>>>,
 }
 
 impl SessionAccept {
-    pub(super) fn new(conn: ez::Connection, session_id: VarInt) -> Self {
+    fn new(conn: ez::Connection, session_id: VarInt) -> Self {
         // Create a stream that just outputs new streams, so it's easy to call from poll.
         let accept_uni = Box::pin(futures::stream::unfold(conn.clone(), |conn| async {
             Some((conn.accept_uni().await, conn))
@@ -422,115 +622,118 @@ impl SessionAccept {
         Self {
             session_id,
 
-            qpack_decoder: None,
-            qpack_encoder: None,
-
-            accept_uni,
-            accept_bi,
-
-            pending_uni: FuturesUnordered::new(),
-            pending_bi: FuturesUnordered::new(),
+            uni: Bridge::new(Uni {
+                incoming: accept_uni,
+                pending: FuturesUnordered::new(),
+            }),
+            bi: Bridge::new(Bi {
+                incoming: accept_bi,
+                pending: FuturesUnordered::new(),
+            }),
         }
     }
 
-    // This is poll-based because we accept and decode streams in parallel.
-    // In async land I would use tokio::JoinSet, but that requires a runtime.
-    // It's better to use FuturesUnordered instead because it's agnostic.
-    pub fn poll_accept_uni(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<RecvStream, SessionError>> {
-        loop {
+    fn poll_accept_uni(&self, waiter: &Waiter) -> Poll<Result<RecvStream, SessionError>> {
+        poll_accept(&self.uni, waiter, |state, cx| loop {
             // Accept any new streams.
-            if let Poll::Ready(Some(res)) = self.accept_uni.poll_next_unpin(cx) {
+            if let Poll::Ready(Some(res)) = state.incoming.poll_next_unpin(cx) {
                 // Start decoding the header and add the future to the list of pending streams.
-                let recv = res?;
+                let recv = match res {
+                    Ok(recv) => recv,
+                    Err(e) => {
+                        return Poll::Ready(Err(e.into()));
+                    }
+                };
                 let pending = Self::decode_uni(recv, self.session_id);
-                self.pending_uni.push(Box::pin(pending));
+                state.pending.push(Box::pin(pending));
 
                 continue;
             }
 
             // Poll the list of pending streams.
-            let (typ, recv) = match ready!(self.pending_uni.poll_next_unpin(cx)) {
-                Some(Ok(res)) => res,
-                Some(Err(err)) => {
+            let res = match state.pending.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(res))) => res,
+                Poll::Ready(Some(Err(err))) => {
                     // Ignore the error, the stream was probably reset early.
                     tracing::warn!(?err, "failed to decode unidirectional stream");
                     continue;
                 }
-                None => return Poll::Pending,
+                Poll::Ready(None) | Poll::Pending => return Poll::Pending,
             };
 
-            // Decide if we keep looping based on the type.
-            match typ {
-                StreamUni::WEBTRANSPORT => {
-                    let recv = RecvStream::new(recv);
-                    return Poll::Ready(Ok(recv));
-                }
-                StreamUni::QPACK_DECODER => {
-                    self.qpack_decoder = Some(recv);
-                }
-                StreamUni::QPACK_ENCODER => {
-                    self.qpack_encoder = Some(recv);
-                }
-                _ => {
-                    // ignore unknown streams
-                    tracing::debug!("ignoring unknown unidirectional stream: {typ:?}");
-                }
+            if let Some(recv) = res {
+                let recv = RecvStream::new(recv);
+                return Poll::Ready(Ok(recv));
             }
-        }
+
+            // Keep looping if it's a stream we want to ignore.
+        })
     }
 
-    // Reads the stream header, returning the stream type.
+    // Reads the stream header, returning Some if it's a WebTransport stream. The peer's QPACK
+    // streams are discarded until they end, so they stay pending for the session's life.
     async fn decode_uni(
         mut recv: ez::RecvStream,
         expected_session: VarInt,
-    ) -> Result<(StreamUni, ez::RecvStream), SessionError> {
+    ) -> Result<Option<ez::RecvStream>, SessionError> {
         // Read the VarInt at the start of the stream.
         let typ = VarInt::read(&mut recv)
             .await
             .map_err(|_| SessionError::Unknown)?;
         let typ = StreamUni(typ);
 
-        if typ == StreamUni::WEBTRANSPORT {
-            // Read the session_id and validate it
-            let session_id = VarInt::read(&mut recv)
-                .await
-                .map_err(|_| SessionError::Unknown)?;
-            if session_id != expected_session {
-                return Err(SessionError::Unknown);
+        match typ {
+            StreamUni::WEBTRANSPORT => {}
+            StreamUni::QPACK_ENCODER | StreamUni::QPACK_DECODER => {
+                discard(recv).await;
+                return Ok(None);
+            }
+            _ => {
+                tracing::debug!("ignoring unknown unidirectional stream: {typ:?}");
+                return Ok(None);
             }
         }
 
-        // We need to keep a reference to the qpack streams if the endpoint (incorrectly) creates them, so return everything.
-        Ok((typ, recv))
+        // Read the session ID and validate it.
+        let session_id = VarInt::read(&mut recv)
+            .await
+            .map_err(|_| SessionError::Unknown)?;
+        if session_id != expected_session {
+            return Err(SessionError::Unknown);
+        }
+
+        Ok(Some(recv))
     }
 
-    pub fn poll_accept_bi(
-        &mut self,
-        cx: &mut Context<'_>,
+    fn poll_accept_bi(
+        &self,
+        waiter: &Waiter,
     ) -> Poll<Result<(SendStream, RecvStream), SessionError>> {
-        loop {
+        poll_accept(&self.bi, waiter, |state, cx| loop {
             // Accept any new streams.
-            if let Poll::Ready(Some(res)) = self.accept_bi.poll_next_unpin(cx) {
+            if let Poll::Ready(Some(res)) = state.incoming.poll_next_unpin(cx) {
                 // Start decoding the header and add the future to the list of pending streams.
-                let (send, recv) = res?;
+                let (send, recv) = match res {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        return Poll::Ready(Err(e.into()));
+                    }
+                };
                 let pending = Self::decode_bi(send, recv, self.session_id);
-                self.pending_bi.push(Box::pin(pending));
+                state.pending.push(Box::pin(pending));
 
                 continue;
             }
 
             // Poll the list of pending streams.
-            let res = match ready!(self.pending_bi.poll_next_unpin(cx)) {
-                Some(Ok(res)) => res,
-                Some(Err(err)) => {
+            let res = match state.pending.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(res))) => res,
+                Poll::Ready(Some(Err(err))) => {
                     // Ignore the error, the stream was probably reset early.
                     tracing::warn!(?err, "failed to decode bidirectional stream");
                     continue;
                 }
-                None => return Poll::Pending,
+                Poll::Ready(None) | Poll::Pending => return Poll::Pending,
             };
 
             if let Some((send, recv)) = res {
@@ -541,7 +744,7 @@ impl SessionAccept {
             }
 
             // Keep looping if it's a stream we want to ignore.
-        }
+        })
     }
 
     // Reads the stream header, returning Some if it's a WebTransport stream.
@@ -567,5 +770,491 @@ impl SessionAccept {
         }
 
         Ok(Some((send, recv)))
+    }
+}
+
+// Read a critical HTTP/3 stream to its end, discarding it. We advertise no QPACK dynamic table
+// and act on no control frame after SETTINGS, but dropping the stream would send STOP_SENDING,
+// which the peer must treat as a connection error, and leaving it unread would hold a whole
+// receive window of the peer's data for the life of the session.
+async fn discard(mut recv: ez::RecvStream) {
+    // The driver keeps queueing up to this much ahead of us, so it must stay finite.
+    while let Ok(Some(_)) = recv.read_chunk(32 * 1024).await {}
+}
+
+impl web_transport_trait::poll::Session for Connection {
+    type SendStream = SendStream;
+    type RecvStream = RecvStream;
+    type Error = SessionError;
+
+    fn poll_accept_uni(&mut self, cx: &mut Context<'_>) -> Poll<Result<RecvStream, SessionError>> {
+        match &self.accept {
+            // `SessionAccept` decodes stream headers, so it keeps its own state and
+            // waiter list; forward to it, holding on to our registration.
+            Some(accept) => self
+                .parked_accept_uni
+                .poll(cx, |waiter| accept.poll_accept_uni(waiter)),
+            None => self.parked_accept_uni.poll(cx, |waiter| {
+                let recv = ready!(self.conn.poll_accept_uni(waiter))?;
+                Poll::Ready(Ok(RecvStream::new(recv)))
+            }),
+        }
+    }
+
+    fn poll_accept_bi(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(SendStream, RecvStream), SessionError>> {
+        match &self.accept {
+            Some(accept) => self
+                .parked_accept_bi
+                .poll(cx, |waiter| accept.poll_accept_bi(waiter)),
+            None => self.parked_accept_bi.poll(cx, |waiter| {
+                let (send, recv) = ready!(self.conn.poll_accept_bi(waiter))?;
+                Poll::Ready(Ok((SendStream::new(send), RecvStream::new(recv))))
+            }),
+        }
+    }
+
+    fn poll_open_uni(&mut self, cx: &mut Context<'_>) -> Poll<Result<SendStream, SessionError>> {
+        // One waiter for the whole operation: it can be registered with the connection
+        // now and the stream later, and both registrations die together.
+        self.parked_open_uni.poll(cx, |waiter| loop {
+            match &mut self.open_uni {
+                OpenUni::Idle => {
+                    let send = ready!(self.conn.poll_open_uni(waiter))?;
+                    self.open_uni = OpenUni::Header { send, offset: 0 };
+                }
+                OpenUni::Header { send, offset } => {
+                    while *offset < self.header_uni.len() {
+                        let size = ready!(send.poll_write(waiter, &self.header_uni[*offset..]))
+                            .map_err(SessionError::Header)?;
+                        *offset += size;
+                    }
+
+                    // Header written: hand the stream over and go idle.
+                    let OpenUni::Header { send, .. } =
+                        std::mem::replace(&mut self.open_uni, OpenUni::Idle)
+                    else {
+                        unreachable!("checked above");
+                    };
+
+                    return Poll::Ready(Ok(SendStream::new(send)));
+                }
+            }
+        })
+    }
+
+    fn poll_open_bi(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(SendStream, RecvStream), SessionError>> {
+        self.parked_open_bi.poll(cx, |waiter| loop {
+            match &mut self.open_bi {
+                OpenBi::Idle => {
+                    let (send, recv) = ready!(self.conn.poll_open_bi(waiter))?;
+                    self.open_bi = OpenBi::Header(Box::new(OpenBiHeader {
+                        send,
+                        recv,
+                        offset: 0,
+                    }));
+                }
+                OpenBi::Header(header) => {
+                    while header.offset < self.header_bi.len() {
+                        let size = ready!(header
+                            .send
+                            .poll_write(waiter, &self.header_bi[header.offset..]))
+                        .map_err(SessionError::Header)?;
+                        header.offset += size;
+                    }
+
+                    let OpenBi::Header(header) = std::mem::replace(&mut self.open_bi, OpenBi::Idle)
+                    else {
+                        unreachable!("checked above");
+                    };
+                    let OpenBiHeader { send, recv, .. } = *header;
+
+                    return Poll::Ready(Ok((SendStream::new(send), RecvStream::new(recv))));
+                }
+            }
+        })
+    }
+
+    fn poll_send_datagram(
+        &mut self,
+        _cx: &mut Context<'_>,
+        payload: &[u8],
+    ) -> Poll<Result<(), SessionError>> {
+        // `ez` queues outbound datagrams into a bounded channel and drops on full,
+        // which is the unreliable contract — there is no capacity to wait for, so
+        // this never parks.
+        let mut buf = BytesMut::with_capacity(self.header_datagram.len() + payload.len());
+        buf.extend_from_slice(&self.header_datagram);
+        buf.extend_from_slice(payload);
+
+        Poll::Ready(self.conn.send_datagram(buf.into()).map_err(Into::into))
+    }
+
+    fn poll_recv_datagram(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes, SessionError>> {
+        let datagram = ready!(self
+            .parked_recv_datagram
+            .poll(cx, |waiter| self.conn.poll_read_datagram(waiter)))?;
+
+        Poll::Ready(self.strip_datagram_header(datagram))
+    }
+
+    fn max_datagram_size(&self) -> usize {
+        Self::max_datagram_size(self)
+    }
+
+    fn protocol(&self) -> Option<&str> {
+        Self::protocol(self)
+    }
+
+    fn close(&mut self, code: u32, reason: &str) {
+        Self::close(self, code, reason);
+    }
+
+    fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<SessionError> {
+        self.parked_closed
+            .poll(cx, |waiter| self.conn.poll_closed(waiter))
+            .map(Into::into)
+    }
+
+    fn stats(&self) -> impl web_transport_trait::Stats {
+        Self::stats(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::{Context as _, Result};
+    use std::{net::Ipv4Addr, time::Duration};
+    use tokio::time::timeout;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    async fn pair() -> Result<(ez::Connection, ez::Connection)> {
+        pair_with(ez::Settings::default()).await
+    }
+
+    /// [`pair`], with the client using `settings`.
+    async fn pair_with(mut settings: ez::Settings) -> Result<(ez::Connection, ez::Connection)> {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let chain = vec![rustls_pki_types::CertificateDer::from(cert.der().to_vec())];
+        let key = rustls_pki_types::PrivateKeyDer::Pkcs8(
+            rustls_pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()),
+        );
+        let mut server = ez::ServerBuilder::default()
+            .with_bind((Ipv4Addr::LOCALHOST, 0))?
+            .with_single_cert(chain, key)?;
+        let port = server.local_addrs()[0].port();
+        settings.verify_peer = false;
+        let client = ez::ClientBuilder::new()
+            .with_bind((Ipv4Addr::LOCALHOST, 0))?
+            .with_settings(settings);
+        timeout(TIMEOUT, async {
+            tokio::try_join!(
+                async {
+                    anyhow::Ok(
+                        client
+                            .connect("127.0.0.1", port)
+                            .await?
+                            .established()
+                            .await?,
+                    )
+                },
+                async {
+                    anyhow::Ok(
+                        server
+                            .accept()
+                            .await?
+                            .context("no incoming connection")?
+                            .accept()
+                            .await?,
+                    )
+                },
+            )
+        })
+        .await?
+    }
+
+    // The peer deliberately retains CONNECT without a capsule reader or a frontend
+    // wrapper. Only dropping the client's final frontend can initiate teardown.
+    struct HttpPair {
+        session: Connection,
+        native: ez::Connection,
+        peer: ez::Connection,
+        _settings: h3::Settings,
+        _connect: h3::Connected,
+    }
+
+    async fn http_pair() -> Result<HttpPair> {
+        http_pair_with(ez::Settings::default()).await
+    }
+
+    async fn http_pair_with(settings: ez::Settings) -> Result<HttpPair> {
+        let (client, peer) = pair_with(settings).await?;
+        let url = url::Url::parse("https://localhost/")?;
+        let (session, (settings, connect)) = timeout(TIMEOUT, async {
+            tokio::try_join!(Connection::connect(client.clone(), url), async {
+                let settings = h3::Settings::connect(&peer).await?;
+                let connect = h3::Connecting::accept(&peer).await?.ok().await?;
+                Ok((settings, connect))
+            },)
+        })
+        .await??;
+        Ok(HttpPair {
+            session,
+            native: client,
+            peer,
+            _settings: settings,
+            _connect: connect,
+        })
+    }
+
+    // Quiche grows a stream's window as it is read, but never past this.
+    const WINDOW: u64 = 4096;
+
+    fn small_window() -> ez::Settings {
+        let mut settings = ez::Settings::default();
+        settings.initial_max_stream_data_uni = WINDOW;
+        settings.max_stream_window = WINDOW;
+        settings
+    }
+
+    /// Write several windows, which only completes if the session keeps reading. More than
+    /// the send buffer, so buffered bytes cannot pass for delivered ones.
+    async fn flood(stream: &mut ez::SendStream, name: &str) -> Result<()> {
+        let mut written = 0;
+        while written < 256 * WINDOW as usize {
+            written += timeout(TIMEOUT, stream.write(&[0; 1024]))
+                .await
+                .with_context(|| format!("{name} stream held unread after {written} bytes"))??;
+        }
+        Ok(())
+    }
+
+    /// The session reads the peer's control stream for its whole life, even while the
+    /// application accepts nothing.
+    #[tokio::test]
+    async fn drains_peer_control_stream() -> Result<()> {
+        let mut pair = http_pair_with(small_window()).await?;
+        flood(&mut pair._settings.send, "control").await?;
+        assert!(!pair.native.is_closed());
+        Ok(())
+    }
+
+    /// An application that accepts streams also drains the QPACK streams it never sees.
+    #[tokio::test]
+    async fn drains_peer_qpack_streams() -> Result<()> {
+        let pair = http_pair_with(small_window()).await?;
+        let mut streams = Vec::new();
+        for typ in [0x02, 0x03] {
+            let mut stream = pair.peer.open_uni().await?;
+            stream.write_all(&[typ]).await?;
+            streams.push(stream);
+        }
+        let writes = async {
+            for stream in &mut streams {
+                flood(stream, "QPACK").await?;
+            }
+            anyhow::Ok(())
+        };
+        tokio::select! {
+            biased;
+            res = writes => res?,
+            res = pair.session.accept_uni() => anyhow::bail!("accepted a QPACK stream: {:?}", res.map(drop)),
+        }
+        assert!(!pair.native.is_closed());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clean_connect_fin_is_a_default_close() -> Result<()> {
+        let mut pair = http_pair().await?;
+        pair._connect.send.finish()?;
+        let closed = timeout(TIMEOUT, pair.session.closed()).await?;
+        assert!(matches!(closed, SessionError::Local(0, reason) if reason.is_empty()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn data_framed_close_capsule_preserves_application_details() -> Result<()> {
+        let mut pair = http_pair().await?;
+        let mut capsule = BytesMut::new();
+        web_transport_proto::Capsule::CloseWebTransportSession {
+            code: 7,
+            reason: "done".into(),
+        }
+        .encode(&mut capsule);
+        let mut frame = BytesMut::new();
+        web_transport_proto::Frame::DATA.encode(&mut frame);
+        VarInt::try_from(capsule.len())?.encode(&mut frame);
+        frame.extend_from_slice(&capsule);
+        pair._connect.send.write_all(&frame).await?;
+        pair._connect.send.finish()?;
+        let closed = timeout(TIMEOUT, pair.session.closed()).await?;
+        assert!(matches!(closed, SessionError::Local(7, reason) if reason == "done"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncated_capsule_is_a_protocol_error() -> Result<()> {
+        let mut pair = http_pair().await?;
+        // A DATA frame carrying the first byte of a two-byte capsule type, with no second byte.
+        let mut frame = BytesMut::new();
+        web_transport_proto::Frame::DATA.encode(&mut frame);
+        VarInt::from_u32(1).encode(&mut frame);
+        frame.extend_from_slice(&[0x68]);
+        pair._connect.send.write_all(&frame).await?;
+        pair._connect.send.finish()?;
+        let closed = timeout(TIMEOUT, pair.session.closed()).await?;
+        assert!(matches!(
+            closed,
+            SessionError::Connection(ez::ConnectionError::Local(0x10e, _))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn final_http_frontend_drop_closes_with_connect_held_open() -> Result<()> {
+        let HttpPair {
+            session,
+            native,
+            peer,
+            _settings,
+            _connect,
+        } = http_pair().await?;
+        let guard = Arc::downgrade(&session._drop);
+        let reader = session._drop.reader.clone().expect("HTTP/3 reader");
+        let streams = session.open_bi().await?;
+        drop(session);
+        assert!(
+            native.is_closed(),
+            "capsule task retained the frontend drop guard"
+        );
+        assert!(guard.upgrade().is_none());
+        timeout(TIMEOUT, async {
+            while !reader.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("capsule reader did not terminate")?;
+        assert!(matches!(
+            timeout(TIMEOUT, peer.closed()).await?,
+            ez::ConnectionError::Remote(DROP_CODE, _)
+        ));
+        drop(streams);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_clone_keeps_session_usable() -> Result<()> {
+        let HttpPair {
+            session,
+            native,
+            peer,
+            _settings,
+            _connect,
+        } = http_pair().await?;
+        let survivor = session.clone();
+        drop(session);
+        assert!(!native.is_closed());
+        survivor.send_datagram(Bytes::from_static(b"still open"))?;
+        assert!(timeout(TIMEOUT, peer.read_datagram())
+            .await??
+            .ends_with(b"still open"));
+        drop(survivor);
+        assert!(native.is_closed());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_open_operations_do_not_keep_frontend_alive() -> Result<()> {
+        let HttpPair {
+            mut session,
+            native,
+            peer: _peer,
+            _settings,
+            _connect,
+        } = http_pair().await?;
+        let (send, recv) = native.open_bi().await?;
+        session.open_bi = OpenBi::Header(Box::new(OpenBiHeader {
+            send,
+            recv,
+            offset: 0,
+        }));
+        session.open_uni = OpenUni::Header {
+            send: native.open_uni().await?,
+            offset: 0,
+        };
+        drop(session);
+        assert!(native.is_closed());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn raw_frontend_clones_own_lifetime_independently_of_native_handles() -> Result<()> {
+        let (native, peer) = pair().await?;
+        let session = Connection::raw(native.clone());
+        let survivor = session.clone();
+        drop(session);
+        assert!(!native.is_closed());
+        let mut send = survivor.open_uni().await?;
+        send.write_all(b"still open").await?;
+        let mut recv = timeout(TIMEOUT, peer.accept_uni()).await??;
+        let mut buf = [0; 10];
+        assert_eq!(timeout(TIMEOUT, recv.read(&mut buf)).await??, Some(10));
+        assert_eq!(&buf, b"still open");
+        drop(survivor);
+        assert!(
+            native.is_closed(),
+            "streams and native handles must not own the frontend"
+        );
+        assert!(matches!(
+            timeout(TIMEOUT, peer.closed()).await?,
+            ez::ConnectionError::Remote(DROP_CODE, _)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_http_close_reason_survives_final_drop() -> Result<()> {
+        let HttpPair {
+            session,
+            native,
+            peer,
+            _settings,
+            _connect,
+        } = http_pair().await?;
+        session.close(42, "explicit close");
+        drop(session);
+        let code = web_transport_proto::error_to_http3(42);
+        assert!(
+            matches!(timeout(TIMEOUT, native.closed()).await?, ez::ConnectionError::Local(c, reason) if c == code && reason == "explicit close")
+        );
+        assert!(
+            matches!(timeout(TIMEOUT, peer.closed()).await?, ez::ConnectionError::Remote(c, reason) if c == code && reason == "explicit close")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_raw_close_reason_survives_final_drop() -> Result<()> {
+        let (native, peer) = pair().await?;
+        let session = Connection::raw(native.clone());
+        session.close(42, "explicit raw close");
+        drop(session);
+        assert!(
+            matches!(timeout(TIMEOUT, native.closed()).await?, ez::ConnectionError::Local(42, reason) if reason == "explicit raw close")
+        );
+        assert!(
+            matches!(timeout(TIMEOUT, peer.closed()).await?, ez::ConnectionError::Remote(42, reason) if reason == "explicit raw close")
+        );
+        Ok(())
     }
 }

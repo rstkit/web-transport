@@ -1,3 +1,4 @@
+use crate::error::CloseReason;
 use std::{
     fmt,
     future::{poll_fn, Future},
@@ -5,17 +6,66 @@ use std::{
     ops::Deref,
     pin::Pin,
     sync::{Arc, Mutex, OnceLock},
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
     time::Duration,
 };
 
 use bytes::{Bytes, BytesMut};
-use futures::stream::{FuturesUnordered, Stream, StreamExt};
+use futures::{
+    future::{AbortHandle, Abortable},
+    stream::{FuturesUnordered, Stream, StreamExt},
+};
+use kio::{Bridge, Waiter};
 
 use crate::{
     proto::{ConnectRequest, ConnectResponse, Frame, StreamUni, VarInt},
+    waiters::Parked,
     ClientError, Connected, RecvStream, SendStream, SessionError, Settings, WebTransportError,
 };
+
+/// The ALPN the QUIC handshake negotiated, or `None` if there was none, the handshake
+/// has not completed, or it is not valid UTF-8.
+///
+/// Quinn only exposes the ALPN via a downcast of the boxed handshake data, so the result
+/// is owned rather than borrowed from the connection.
+fn negotiated_alpn(conn: &quinn::Connection) -> Option<String> {
+    let data = conn.handshake_data()?;
+    let data = data.downcast::<crate::crypto::HandshakeData>().ok()?;
+
+    String::from_utf8(data.protocol?).ok()
+}
+
+// Only frontend Session clones own this guard. Taking `close` transfers teardown
+// to the graceful-close future, so final Session drop cannot interrupt its capsule.
+struct SessionOwner {
+    close: Mutex<Option<Close>>,
+}
+
+// Captured before constructing the close future: even cancellation before its
+// first poll must close locally and wake the capsule reader without spawning.
+struct Close {
+    conn: quinn::Connection,
+    reader: Option<AbortHandle>,
+    code: quinn::VarInt,
+    reason: Vec<u8>,
+    // Drop only after the synchronous close, so an implicit FIN cannot race it.
+    send: Option<quinn::SendStream>,
+    // HTTP/3 control and accepted QPACK streams must survive through graceful close.
+    _control: Option<Arc<quinn::SendStream>>,
+    _accept: Option<Arc<SessionAccept>>,
+}
+
+impl Drop for Close {
+    fn drop(&mut self) {
+        // Preserve a closure already observed from the peer or another terminal path.
+        if self.conn.close_reason().is_none() {
+            self.conn.close(self.code, &self.reason);
+        }
+        if let Some(reader) = &self.reader {
+            reader.abort();
+        }
+    }
+}
 
 /// An established WebTransport session, acting like a full QUIC connection. See [`quinn::Connection`].
 ///
@@ -24,41 +74,71 @@ use crate::{
 ///   2. Errors codes are encoded with the session ID, so they aren't full QUIC error codes.
 ///   3. Stream IDs may have gaps in them, used by HTTP/3 transparant to the application.
 ///
+/// Dropping the final Session clone closes the connection immediately, even if streams or
+/// native connection handles remain. An explicit [`Self::close`] already in progress keeps
+/// its bounded graceful close instead. Internal tasks do not own the session's lifetime.
+///
 /// Deref is used to expose non-overloaded methods on [`quinn::Connection`].
 /// These should be safe to use with WebTransport, but file a PR if you find one that isn't.
 #[derive(Clone)]
 pub struct Session {
+    owner: Arc<SessionOwner>,
+
     conn: quinn::Connection,
 
     // The session ID, as determined by the stream ID of the connect request.
     session_id: Option<VarInt>,
 
-    // The accept logic is stateful, so use an Arc<Mutex> to share it.
-    accept: Option<Arc<Mutex<SessionAccept>>>,
+    accept: Option<Arc<SessionAccept>>,
 
     // Cache the headers in front of each stream we open.
-    header_uni: Vec<u8>,
-    header_bi: Vec<u8>,
-    header_datagram: Vec<u8>,
-
-    // Keep a reference to the settings and connect stream to avoid closing them until dropped.
-    #[allow(dead_code)]
-    settings: Option<Arc<Settings>>,
-
-    // The send side of the CONNECT stream, used to write the CloseWebTransportSession capsule.
-    // Wrapped in Arc<Mutex<Option<...>>> so close() can take it exactly once.
-    connect_send: Arc<Mutex<Option<quinn::SendStream>>>,
+    header_uni: Bytes,
+    header_bi: Bytes,
+    header_datagram: Bytes,
 
     // Session error, set once by either local close() or the background task
     // when a remote CloseWebTransportSession capsule is received.
     // Uses OnceLock for set-once, first-writer-wins semantics with lock-free reads.
-    error: Arc<OnceLock<SessionError>>,
+    error: Arc<CloseReason>,
 
-    // The request sent by the client.
-    request: ConnectRequest,
+    // The request sent by the client, or None for a raw QUIC session.
+    request: Option<ConnectRequest>,
 
-    // The response sent by the server.
-    response: ConnectResponse,
+    // The response sent by the server, or None for a raw QUIC session.
+    response: Option<ConnectResponse>,
+
+    // The ALPN negotiated by the QUIC handshake, for raw QUIC sessions. Quinn only
+    // exposes it behind an allocating downcast, so `protocol()` has nothing in the
+    // connection to borrow from and needs somewhere to keep the result.
+    //
+    // Resolved on first read rather than at construction: `raw()` accepts any
+    // connection, including one from `into_0rtt()` whose handshake has not completed
+    // and so has no ALPN yet. Only a successful read is latched, so an early call
+    // cannot pin `None` for the life of the session. Shared across clones.
+    //
+    // Unused by HTTP/3 sessions, which read the subprotocol out of the response.
+    alpn: Arc<OnceLock<String>>,
+
+    // Quinn exposes these only as futures, and those futures hold the `Notify`
+    // registration that will wake us — rebuilding one per poll would drop the
+    // registration and we would never be woken. Each is per-clone, so cloning the
+    // session is what gives you concurrent operations.
+    //
+    // Only used by `Session::raw`, where there is no `SessionAccept` to forward to
+    // and Quinn's own accept futures hold the registration.
+    op_accept_uni: crate::op::Op<Result<RecvStream, SessionError>>,
+    op_accept_bi: crate::op::Op<Result<(SendStream, RecvStream), SessionError>>,
+    op_open_uni: crate::op::Op<Result<SendStream, SessionError>>,
+    op_open_bi: crate::op::Op<Result<(SendStream, RecvStream), SessionError>>,
+    op_send_datagram: crate::op::Op<Result<(), SessionError>>,
+    op_recv_datagram: crate::op::Op<Result<Bytes, SessionError>>,
+    op_closed: crate::op::Op<SessionError>,
+
+    // `SessionAccept` holds its waiters weakly, so the handle this clone registered
+    // with has to outlive the poll that made it. Per-clone, for the same reason as the
+    // ops above.
+    parked_accept_uni: Parked,
+    parked_accept_bi: Parked,
 }
 
 impl Session {
@@ -78,86 +158,116 @@ impl Session {
         let mut header_datagram = Vec::new();
         session_id.encode(&mut header_datagram);
 
-        let error: Arc<OnceLock<SessionError>> = Arc::new(OnceLock::new());
+        let error = Arc::new(CloseReason::http3());
 
-        // Accept logic is stateful, so use an Arc<Mutex> to share it.
-        let accept = SessionAccept::new(conn.clone(), session_id, error.clone());
+        let accept = Arc::new(SessionAccept::new(conn.clone(), session_id, error.clone()));
+
+        let (reader, registration) = AbortHandle::new_pair();
+        let owner = Arc::new(SessionOwner {
+            close: Mutex::new(Some(Close {
+                conn: conn.clone(),
+                reader: Some(reader),
+                code: crate::error::encode_stream_code(0, false),
+                reason: Vec::new(),
+                send: Some(connect.send),
+                _control: Some(Arc::new(settings.send)),
+                _accept: Some(accept.clone()),
+            })),
+        });
 
         let this = Self {
+            owner,
             conn,
-            accept: Some(Arc::new(Mutex::new(accept))),
+            accept: Some(accept),
             session_id: Some(session_id),
-            header_uni,
-            header_bi,
-            header_datagram,
-            settings: Some(Arc::new(settings)),
-            connect_send: Arc::new(Mutex::new(Some(connect.send))),
+            header_uni: header_uni.into(),
+            header_bi: header_bi.into(),
+            header_datagram: header_datagram.into(),
             error: error.clone(),
-            request: connect.request.clone(),
-            response: connect.response.clone(),
+            request: Some(connect.request.clone()),
+            response: Some(connect.response.clone()),
+            alpn: Default::default(),
+            op_accept_uni: Default::default(),
+            op_accept_bi: Default::default(),
+            op_open_uni: Default::default(),
+            op_open_bi: Default::default(),
+            op_send_datagram: Default::default(),
+            op_recv_datagram: Default::default(),
+            op_closed: Default::default(),
+            parked_accept_uni: Default::default(),
+            parked_accept_bi: Default::default(),
         };
 
-        // Run a background task to read capsules from the CONNECT recv stream.
+        // Run a background task to read capsules from the CONNECT recv stream, on whichever
+        // runtime quinn detects, as quinn's own Endpoint::client and Endpoint::server do.
+        let runtime = quinn::default_runtime().expect("no async runtime found");
         let conn2 = this.conn.clone();
-        tokio::spawn(Self::run_recv(conn2, connect.recv, error));
+        // Every end of the capsule reader closes the connection, which ends the discard too.
+        let recv = futures::future::join(
+            Self::run_recv(conn2, connect.recv, error),
+            discard(settings.recv),
+        );
+        let recv = Abortable::new(recv, registration);
+        runtime.spawn(Box::pin(async move {
+            let _ = recv.await;
+        }));
 
         this
     }
 
     // Read capsules from the CONNECT recv stream until it's closed,
     // then record the close error and tear down the connection.
-    async fn run_recv(
-        conn: quinn::Connection,
-        recv: quinn::RecvStream,
-        error: Arc<OnceLock<SessionError>>,
-    ) {
+    async fn run_recv(conn: quinn::Connection, recv: quinn::RecvStream, error: Arc<CloseReason>) {
         let close_info = Self::read_capsules(recv).await;
-        let code = close_info.as_ref().map_or(0, |(c, _)| *c);
-
-        let http3_code: quinn::VarInt = web_transport_proto::error_to_http3(code)
-            .try_into()
-            .unwrap();
-
-        // Try to record the remote close error. If close() already set
-        // the error, it owns the connection teardown, so we bail out.
         match close_info {
-            Some((code, reason)) => {
+            Ok((code, reason)) => {
                 let err = WebTransportError::Closed(code, reason.clone());
                 if error.set(err.into()).is_err() {
                     return;
                 }
-                conn.close(http3_code, reason.as_bytes());
+                if conn.close_reason().is_none() {
+                    conn.close(
+                        crate::error::encode_stream_code(code, false),
+                        reason.as_bytes(),
+                    );
+                }
             }
-            None => {
-                let err = quinn::ConnectionError::LocallyClosed.into();
+            Err(cause) => {
+                let err = conn.close_reason().map(Into::into).unwrap_or_else(|| {
+                    SessionError::WebTransportError(WebTransportError::CapsuleError(format!(
+                        "{:#}",
+                        anyhow::Error::new(cause)
+                    )))
+                });
                 if error.set(err).is_err() {
                     return;
                 }
-                conn.close(http3_code, b"");
+                if conn.close_reason().is_none() {
+                    // H3_MESSAGE_ERROR: the CONNECT stream did not contain valid capsules.
+                    conn.close(0x10eu32.into(), b"invalid CONNECT capsule stream");
+                }
             }
         };
     }
 
     // Keep reading capsules from the CONNECT recv stream until it's closed.
-    // Returns Some((code, reason)) if a CloseWebTransportSession capsule was received,
-    // or None if the stream closed without a capsule.
-    async fn read_capsules(recv: quinn::RecvStream) -> Option<(u32, String)> {
+    // A clean FIN without a close capsule is the default successful close.
+    async fn read_capsules(
+        recv: quinn::RecvStream,
+    ) -> Result<(u32, String), web_transport_proto::CapsuleError> {
         let mut reader = web_transport_proto::Http3CapsuleReader::new(recv);
         loop {
             match reader.read().await {
                 Ok(Some(web_transport_proto::Capsule::CloseWebTransportSession {
                     code,
                     reason,
-                })) => return Some((code, reason)),
+                })) => return Ok((code, reason)),
                 Ok(Some(web_transport_proto::Capsule::Grease { .. })) => {}
                 Ok(Some(web_transport_proto::Capsule::Unknown { typ, payload })) => {
                     tracing::warn!(%typ, size = payload.len(), "unknown capsule");
                 }
-                Ok(None) => return None,
-                Err(e) => {
-                    tracing::warn!(?e, "failed to read capsule");
-                    return None;
-                }
+                Ok(None) => return Ok((0, String::new())),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -174,7 +284,7 @@ impl Session {
         let settings = Settings::connect(&conn).await?;
 
         // Send the HTTP/3 CONNECT request.
-        let connect = Connected::open(&conn, request).await?;
+        let connect = Connected::open(&conn, request.with_peer_settings(&settings.peer)).await?;
 
         // Return the resulting session with a reference to the control/connect streams.
         // If either stream is closed, then the session will be closed, so we need to keep them around.
@@ -186,7 +296,9 @@ impl Session {
     /// Accept a new unidirectional stream. See [`quinn::Connection::accept_uni`].
     pub async fn accept_uni(&self) -> Result<RecvStream, SessionError> {
         if let Some(accept) = &self.accept {
-            poll_fn(|cx| accept.lock().unwrap().poll_accept_uni(cx))
+            // `kio::wait` owns the waiter, so dropping this future — a `timeout` that
+            // expires, say — also drops its registration in `SessionAccept`.
+            kio::wait(|waiter| accept.poll_accept_uni(waiter))
                 .await
                 .map_err(|e| self.map_error(e))
         } else {
@@ -195,60 +307,45 @@ impl Session {
                 .accept_uni()
                 .await
                 .map_err(|e| self.map_error(e))?;
-            Ok(RecvStream::new(recv, self.error.clone()))
+            Ok(RecvStream::new(recv, self.error.clone(), true))
         }
     }
 
     /// Accept a new bidirectional stream. See [`quinn::Connection::accept_bi`].
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream), SessionError> {
         if let Some(accept) = &self.accept {
-            poll_fn(|cx| accept.lock().unwrap().poll_accept_bi(cx))
+            kio::wait(|waiter| accept.poll_accept_bi(waiter))
                 .await
                 .map_err(|e| self.map_error(e))
         } else {
             let (send, recv) = self.conn.accept_bi().await.map_err(|e| self.map_error(e))?;
             Ok((
-                SendStream::new(send, self.error.clone()),
-                RecvStream::new(recv, self.error.clone()),
+                SendStream::new(send, self.error.clone(), true),
+                RecvStream::new(recv, self.error.clone(), true),
             ))
         }
     }
 
     /// Open a new unidirectional stream. See [`quinn::Connection::open_uni`].
     pub async fn open_uni(&self) -> Result<SendStream, SessionError> {
-        let mut send = self.conn.open_uni().await.map_err(|e| self.map_error(e))?;
-
-        // Set the stream priority to max and then write the stream header.
-        // Otherwise the application could write data with lower priority than the header, resulting in queuing.
-        // Also the header is very important for determining the session ID without reliable reset.
-        send.set_priority(i32::MAX).ok();
-        Self::write_full(&mut send, &self.header_uni)
-            .await
-            .map_err(|e| self.map_error(e))?;
-
-        // Reset the stream priority back to the default of 0.
-        send.set_priority(0).ok();
-        Ok(SendStream::new(send, self.error.clone()))
+        Self::open_uni_owned(
+            self.conn.clone(),
+            self.header_uni.clone(),
+            self.error.clone(),
+            self.is_raw(),
+        )
+        .await
     }
 
     /// Open a new bidirectional stream. See [`quinn::Connection::open_bi`].
     pub async fn open_bi(&self) -> Result<(SendStream, RecvStream), SessionError> {
-        let (mut send, recv) = self.conn.open_bi().await.map_err(|e| self.map_error(e))?;
-
-        // Set the stream priority to max and then write the stream header.
-        // Otherwise the application could write data with lower priority than the header, resulting in queuing.
-        // Also the header is very important for determining the session ID without reliable reset.
-        send.set_priority(i32::MAX).ok();
-        Self::write_full(&mut send, &self.header_bi)
-            .await
-            .map_err(|e| self.map_error(e))?;
-
-        // Reset the stream priority back to the default of 0.
-        send.set_priority(0).ok();
-        Ok((
-            SendStream::new(send, self.error.clone()),
-            RecvStream::new(recv, self.error.clone()),
-        ))
+        Self::open_bi_owned(
+            self.conn.clone(),
+            self.header_bi.clone(),
+            self.error.clone(),
+            self.is_raw(),
+        )
+        .await
     }
 
     /// Asynchronously receives an application datagram from the remote peer.
@@ -257,27 +354,7 @@ impl Session {
     /// peer over the connection.
     /// It waits for a datagram to become available and returns the received bytes.
     pub async fn read_datagram(&self) -> Result<Bytes, SessionError> {
-        let mut datagram = self
-            .conn
-            .read_datagram()
-            .await
-            .map_err(|e| self.map_error(e))?;
-
-        let mut cursor = Cursor::new(&datagram);
-
-        if let Some(session_id) = self.session_id {
-            // We have to check and strip the session ID from the datagram.
-            let actual_id =
-                VarInt::decode(&mut cursor).map_err(|_| WebTransportError::UnknownSession)?;
-            if actual_id != session_id {
-                return Err(WebTransportError::UnknownSession.into());
-            }
-        }
-
-        // Return the datagram without the session ID.
-        let datagram = datagram.split_off(cursor.position() as usize);
-
-        Ok(datagram)
+        Self::read_datagram_owned(self.conn.clone(), self.session_id, self.error.clone()).await
     }
 
     /// Sends an application datagram to the remote peer.
@@ -285,32 +362,51 @@ impl Session {
     /// Datagrams are unreliable and may be dropped or delivered out of order.
     /// The data must be smaller than [`max_datagram_size`](Self::max_datagram_size).
     pub fn send_datagram(&self, data: Bytes) -> Result<(), SessionError> {
-        let result = if !self.header_datagram.is_empty() {
-            // Unfortunately, we need to allocate/copy each datagram because of the Quinn API.
-            // Pls go +1 if you care: https://github.com/quinn-rs/quinn/issues/1724
-            let mut buf = BytesMut::with_capacity(self.header_datagram.len() + data.len());
+        self.conn
+            .send_datagram(self.framed_datagram(data))
+            .map_err(|e| self.map_error(e))
+    }
 
-            // Prepend the datagram with the header indicating the session ID.
-            buf.extend_from_slice(&self.header_datagram);
-            buf.extend_from_slice(&data);
+    /// Sends an application datagram, waiting for buffer space if the send buffer is full.
+    ///
+    /// Unlike [`send_datagram`](Self::send_datagram), this applies backpressure instead of
+    /// returning an error when there are too many outstanding datagrams.
+    ///
+    /// Datagrams are unreliable and may be dropped or delivered out of order.
+    /// The data must be smaller than [`max_datagram_size`](Self::max_datagram_size).
+    pub async fn send_datagram_wait(&self, data: Bytes) -> Result<(), SessionError> {
+        self.conn
+            .send_datagram_wait(self.framed_datagram(data))
+            .await
+            .map_err(|e| self.map_error(e))
+    }
 
-            self.conn.send_datagram(buf.into())
+    /// `data` behind the session ID header, or unchanged for a raw session.
+    fn framed_datagram(&self, data: Bytes) -> Bytes {
+        if self.header_datagram.is_empty() {
+            data
         } else {
-            self.conn.send_datagram(data)
-        };
-
-        result.map_err(|e| self.map_error(e))?;
-        Ok(())
+            Self::frame_datagram(&self.header_datagram, &data)
+        }
     }
 
     /// Computes the maximum size of datagrams that may be passed to
-    /// [`send_datagram`](Self::send_datagram).
+    /// [`send_datagram`](Self::send_datagram), or 0 when the peer does not accept datagrams.
     pub fn max_datagram_size(&self) -> usize {
-        let mtu = self
-            .conn
+        self.conn
             .max_datagram_size()
-            .expect("datagram support is required");
-        mtu.saturating_sub(self.header_datagram.len())
+            .unwrap_or(0)
+            .saturating_sub(self.header_datagram.len())
+    }
+
+    /// The number of bytes of available space in the outgoing datagram buffer.
+    ///
+    /// The session-ID header is subtracted, so this reflects the payload bytes that may be
+    /// passed to [`send_datagram`](Self::send_datagram) before it starts dropping datagrams.
+    pub fn datagram_send_buffer_space(&self) -> usize {
+        self.conn
+            .datagram_send_buffer_space()
+            .saturating_sub(self.header_datagram.len())
     }
 
     /// Close the session with an error code and reason.
@@ -319,55 +415,74 @@ impl Session {
     /// capsule is written on the CONNECT stream before the QUIC connection is closed.
     /// This allows browser clients to receive the close code and reason via `WebTransport.closed`.
     ///
-    /// The capsule write and connection close happen asynchronously in a spawned task.
-    /// Callers should `await` [`Session::closed()`] to ensure the capsule has been
-    /// delivered. Session operations will fail once the QUIC connection is closed.
+    /// The capsule write and connection close happen asynchronously in a task spawned on
+    /// the runtime [`quinn::default_runtime`] detects. Callers should `await`
+    /// [`Session::closed()`] to wait for peer closure or the bounded timeout. Session
+    /// operations will fail once the QUIC connection is closed.
+    ///
+    /// Final Session drop preserves this graceful close. Cancelling its task closes the
+    /// native connection and requests capsule-reader cancellation synchronously, even
+    /// before the task's first poll. Runtime shutdown releases dropped task resources;
+    /// peer delivery and execution of awakened futures require a live runtime.
+    ///
+    /// When called where no runtime can be detected, such as outside a tokio runtime with
+    /// only quinn's tokio support enabled, the capsule is skipped and the QUIC connection is
+    /// closed immediately with the same code and reason.
     pub fn close(&self, code: u32, reason: &[u8]) {
+        self.close_on(code, reason, quinn::default_runtime());
+    }
+
+    fn close_on(&self, code: u32, reason: &[u8], runtime: Option<Arc<dyn quinn::Runtime>>) {
         // Record the local close error. First writer wins — if the background
         // task already set a remote close error, or close() was already called,
-        // this is a no-op.
+        // this is a no-op. A native failure that already arrived is latched first.
+        if let Some(err) = self.conn.close_reason() {
+            // `map_error` decodes raw codes too, but only raw mapping latches the
+            // result itself. Preserve an observed HTTP/3 peer close before returning.
+            let _ = self.error.set(self.map_error(err));
+            return;
+        }
         let err = SessionError::ConnectionError(quinn::ConnectionError::LocallyClosed);
         if self.error.set(err).is_err() {
             return;
         }
 
-        if self.session_id.is_some() {
-            // Take the send stream for the capsule write.
-            let send = self.connect_send.lock().unwrap().take();
+        // Move the synchronous fallback into the future itself, never into an async
+        // wrapper that would construct it only on the task's first poll.
+        let mut close = self
+            .owner
+            .close
+            .lock()
+            .unwrap()
+            .take()
+            .expect("first close");
+        close.code = crate::error::encode_stream_code(code, self.is_raw());
+        close.reason = reason.to_vec();
 
-            if let Some(send) = send {
-                let reason = String::from_utf8_lossy(reason).into_owned();
-                let conn = self.conn.clone();
-                let capsule =
-                    web_transport_proto::Capsule::CloseWebTransportSession { code, reason };
-                let timeout = (self.rtt() * 3).max(Duration::from_millis(100));
-
-                tokio::spawn(async move {
-                    Self::close_with_capsule(conn, send, capsule, code, timeout).await;
-                });
-            }
-        } else {
-            // Raw QUIC mode: no capsule needed.
-            self.conn.close(code.into(), reason);
+        if close.send.is_none() {
+            return; // Raw sessions close synchronously without a capsule.
         }
+        let Some(runtime) = runtime else {
+            return; // `close` performs immediate teardown before dropping CONNECT.
+        };
+        let capsule = web_transport_proto::Capsule::CloseWebTransportSession {
+            code,
+            reason: String::from_utf8_lossy(reason).into_owned(),
+        };
+        let timeout = (self.rtt() * 3).max(Duration::from_millis(100));
+        runtime.clone().spawn(Box::pin(Self::close_with_capsule(
+            close, capsule, timeout, runtime,
+        )));
     }
 
-    /// Write the CloseWebTransportSession capsule, finish the stream, wait for
-    /// the peer to close the connection (or timeout), then force-close.
+    /// Write the close capsule, finish CONNECT, then await the peer within one deadline.
+    /// Dropping this future at any point performs the same synchronous teardown.
     async fn close_with_capsule(
-        conn: quinn::Connection,
-        mut send: quinn::SendStream,
+        mut close: Close,
         capsule: web_transport_proto::Capsule,
-        code: u32,
-        timeout: std::time::Duration,
+        timeout: Duration,
+        runtime: Arc<dyn quinn::Runtime>,
     ) {
-        let http3_code: quinn::VarInt = web_transport_proto::error_to_http3(code)
-            .try_into()
-            .unwrap();
-
-        // Encode the capsule, then wrap it in an HTTP/3 DATA frame.
-        // In HTTP/3, capsule data is carried inside DATA frames on the CONNECT
-        // stream (RFC 9297 Section 3.2).
         let mut capsule_bytes = Vec::new();
         capsule.encode(&mut capsule_bytes);
 
@@ -375,38 +490,36 @@ impl Session {
         Frame::DATA.encode(&mut frame);
         let Ok(len) = VarInt::try_from(capsule_bytes.len()) else {
             tracing::warn!("capsule too large to encode as DATA frame");
-            conn.close(http3_code, b"");
             return;
         };
         len.encode(&mut frame);
         frame.extend_from_slice(&capsule_bytes);
 
-        // Bound the entire graceful-close sequence (capsule write, FIN,
-        // waiting for the peer) with a single timeout.  Without this, an
-        // unresponsive peer can cause write_all to block indefinitely when
-        // the send buffer fills up and no idle timeout is configured.
+        // Bound the write as well as the peer wait: flow control can block the
+        // capsule indefinitely when the peer neither reads nor closes.
         let graceful = async {
-            // Write the DATA frame to the CONNECT send stream.
+            let send = close
+                .send
+                .as_mut()
+                .expect("HTTP/3 close has a CONNECT stream");
             if let Err(e) = send.write_all(&frame).await {
                 tracing::warn!(?e, "failed to write CloseWebTransportSession capsule");
-                conn.close(http3_code, b"");
                 return;
             }
-
-            // FIN the send stream so the peer knows no more capsules are coming.
             if let Err(e) = send.finish() {
                 tracing::warn!(?e, "failed to finish CONNECT send stream");
-                conn.close(http3_code, b"");
                 return;
             }
-
-            // Wait for the peer to close the CONNECT stream after receiving the capsule.
-            conn.closed().await;
+            close.conn.closed().await;
         };
 
-        if tokio::time::timeout(timeout, graceful).await.is_err() {
+        // Timer deadlines are on the runtime's clock, which need not match Instant::now.
+        let mut timer = runtime.new_timer(runtime.now() + timeout);
+        let expired = poll_fn(|cx| timer.as_mut().poll(cx));
+        futures::pin_mut!(graceful, expired);
+        if let futures::future::Either::Right(_) = futures::future::select(graceful, expired).await
+        {
             tracing::debug!("timeout waiting for peer to close; force-closing connection");
-            conn.close(http3_code, b"");
         }
     }
 
@@ -417,8 +530,9 @@ impl Session {
     ///
     /// Unlike [`quinn::Connection::closed`], this does **not** return early when
     /// [`close()`](Self::close) has been called. It waits for the underlying QUIC
-    /// connection to shut down, ensuring the `CloseWebTransportSession` capsule has
-    /// been delivered. Use [`close_reason()`](Self::close_reason) for a non-blocking check.
+    /// connection to shut down after peer closure or the bounded graceful-close timeout.
+    /// A timeout or task cancellation can prevent capsule delivery.
+    /// Use [`close_reason()`](Self::close_reason) for a non-blocking check.
     pub async fn closed(&self) -> SessionError {
         self.map_error(self.conn.closed().await)
     }
@@ -428,22 +542,18 @@ impl Session {
         self.conn.close_reason().map(|e| self.map_error(e))
     }
 
-    /// Replace connection-level errors with the stored session error if available.
-    fn map_error(&self, e: impl Into<SessionError>) -> SessionError {
-        let e = e.into();
-        if let Some(err) = self.error.get() {
-            if matches!(
-                &e,
-                SessionError::ConnectionError(_)
-                    | SessionError::WebTransportError(WebTransportError::Closed(..))
-                    | SessionError::SendDatagramError(quinn::SendDatagramError::ConnectionLost(_))
-            ) {
-                return err.clone();
-            }
-        }
-        e
+    /// Whether this is a raw QUIC session, with no HTTP/3 layer.
+    fn is_raw(&self) -> bool {
+        self.session_id.is_none()
     }
 
+    /// Replace connection-level errors with the stored session error if available.
+    fn map_error(&self, e: impl Into<SessionError>) -> SessionError {
+        self.error.map(e)
+    }
+}
+
+impl Session {
     async fn write_full(send: &mut quinn::SendStream, buf: &[u8]) -> Result<(), SessionError> {
         match send.write_all(buf).await {
             Ok(_) => Ok(()),
@@ -452,36 +562,84 @@ impl Session {
         }
     }
 
-    /// Create a new session from a raw QUIC connection and a URL.
+    /// Create a new session from a raw QUIC connection.
     ///
-    /// This is used to pretend like a QUIC connection is a WebTransport session.
-    /// It's a hack, but it makes it much easier to support WebTransport and raw QUIC simultaneously.
-    pub fn raw(
-        conn: quinn::Connection,
-        request: impl Into<ConnectRequest>,
-        response: impl Into<ConnectResponse>,
-    ) -> Self {
+    /// The final Session clone closes the connection even if native connection handles
+    /// or streams remain. Retain a Session clone to keep the connection alive.
+    ///
+    /// This is used to pretend like a QUIC connection is a WebTransport session,
+    /// making it easier to support WebTransport and raw QUIC simultaneously.
+    ///
+    /// There is no HTTP/3 exchange, so [`Self::request`] and [`Self::response`] both
+    /// return `None`. [`Self::protocol`] reports the ALPN negotiated by the QUIC
+    /// handshake, read from `conn` on demand — a connection that is still handshaking
+    /// (from `into_0rtt`, say) is fine, it just has no ALPN to report until it is done.
+    pub fn raw(conn: quinn::Connection) -> Self {
         Self {
+            owner: Arc::new(SessionOwner {
+                close: Mutex::new(Some(Close {
+                    conn: conn.clone(),
+                    reader: None,
+                    code: 0u32.into(),
+                    reason: Vec::new(),
+                    send: None,
+                    _control: None,
+                    _accept: None,
+                })),
+            }),
+            error: Arc::new(CloseReason::raw(conn.clone())),
             conn,
             session_id: None,
             header_uni: Default::default(),
             header_bi: Default::default(),
             header_datagram: Default::default(),
             accept: None,
-            settings: None,
-            connect_send: Arc::new(Mutex::new(None)),
-            error: Arc::new(OnceLock::new()),
-            request: request.into(),
-            response: response.into(),
+            op_accept_uni: Default::default(),
+            op_accept_bi: Default::default(),
+            op_open_uni: Default::default(),
+            op_open_bi: Default::default(),
+            op_send_datagram: Default::default(),
+            op_recv_datagram: Default::default(),
+            op_closed: Default::default(),
+            parked_accept_uni: Default::default(),
+            parked_accept_bi: Default::default(),
+            request: None,
+            response: None,
+            alpn: Default::default(),
         }
     }
 
-    pub fn request(&self) -> &ConnectRequest {
-        &self.request
+    /// Returns the [`ConnectRequest`] if this session was established over HTTP/3,
+    /// or `None` for a raw QUIC session.
+    pub fn request(&self) -> Option<&ConnectRequest> {
+        self.request.as_ref()
     }
 
-    pub fn response(&self) -> &ConnectResponse {
-        &self.response
+    /// Returns the [`ConnectResponse`] if this session was established over HTTP/3,
+    /// or `None` for a raw QUIC session.
+    pub fn response(&self) -> Option<&ConnectResponse> {
+        self.response.as_ref()
+    }
+
+    /// Returns the application protocol negotiated for this session.
+    ///
+    /// For an HTTP/3 session this is the subprotocol the server selected via
+    /// `WT-Available-Protocols`; for a raw QUIC session it is the negotiated ALPN.
+    /// `None` if neither was negotiated, the ALPN is not valid UTF-8, or the raw
+    /// connection is still handshaking.
+    pub fn protocol(&self) -> Option<&str> {
+        if let Some(response) = &self.response {
+            return response.protocol.as_deref();
+        }
+
+        if let Some(alpn) = self.alpn.get() {
+            return Some(alpn);
+        }
+
+        // Latch only a successful read, so a call made while the connection is still
+        // handshaking cannot pin `None` for the life of the session.
+        let alpn = negotiated_alpn(&self.conn)?;
+        Some(self.alpn.get_or_init(|| alpn))
     }
 
     /// Return connection-level statistics.
@@ -489,6 +647,7 @@ impl Session {
         SessionStats {
             stats: self.conn.stats(),
             rtt: self.conn.rtt(),
+            pacing_rate: self.conn.congestion_state().metrics().pacing_rate,
         }
     }
 }
@@ -515,46 +674,50 @@ impl PartialEq for Session {
 
 impl Eq for Session {}
 
+// Bridge registers each caller before polling and defers inline wakes until unlock.
+// A stream or an error also lets the other callers retry, even without a driver wake.
+fn poll_accept<S, T>(
+    bridge: &Bridge<S>,
+    waiter: &Waiter,
+    poll: impl FnOnce(&mut S, &mut Context<'_>) -> Poll<T>,
+) -> Poll<T> {
+    bridge.poll(waiter, |state, cx| {
+        let result = poll(state, cx);
+        if result.is_ready() {
+            cx.waker().wake_by_ref();
+        }
+        result
+    })
+}
+
 // Type aliases just so clippy doesn't complain about the complexity.
 type AcceptUni = dyn Stream<Item = Result<quinn::RecvStream, quinn::ConnectionError>> + Send;
 type AcceptBi = dyn Stream<Item = Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError>>
     + Send;
-type PendingUni = dyn Future<Output = Result<(StreamUni, quinn::RecvStream), SessionError>> + Send;
+type PendingUni = dyn Future<Output = Result<Option<quinn::RecvStream>, SessionError>> + Send;
 type PendingBi = dyn Future<Output = Result<Option<(quinn::SendStream, quinn::RecvStream)>, SessionError>>
     + Send;
 
-// Logic just for accepting streams, which is annoying because of the stream header.
-pub struct SessionAccept {
+// Decode headers concurrently so one stalled stream cannot block later arrivals.
+struct SessionAccept {
     session_id: VarInt,
+    error: Arc<CloseReason>,
+    uni: Bridge<Uni>,
+    bi: Bridge<Bi>,
+}
 
-    // Shared session error for propagation to accepted streams.
-    error: Arc<OnceLock<SessionError>>,
+struct Uni {
+    incoming: Pin<Box<AcceptUni>>,
+    pending: FuturesUnordered<Pin<Box<PendingUni>>>,
+}
 
-    // We also need to keep a reference to the qpack streams if the endpoint (incorrectly) creates them.
-    // Again, this is just so they don't get closed until we drop the session.
-    qpack_encoder: Option<quinn::RecvStream>,
-    qpack_decoder: Option<quinn::RecvStream>,
-
-    accept_uni: Pin<Box<AcceptUni>>,
-    accept_bi: Pin<Box<AcceptBi>>,
-
-    // Keep track of work being done to read/write the WebTransport stream header.
-    pending_uni: FuturesUnordered<Pin<Box<PendingUni>>>,
-    pending_bi: FuturesUnordered<Pin<Box<PendingBi>>>,
-
-    // Wakers from concurrent callers of accept_bi / accept_uni.
-    // When one caller gets a stream, all others are woken so they can retry.
-    // This fixes the lost-waker bug where the unfold stream only stores one waker.
-    bi_wakers: Vec<Waker>,
-    uni_wakers: Vec<Waker>,
+struct Bi {
+    incoming: Pin<Box<AcceptBi>>,
+    pending: FuturesUnordered<Pin<Box<PendingBi>>>,
 }
 
 impl SessionAccept {
-    pub(crate) fn new(
-        conn: quinn::Connection,
-        session_id: VarInt,
-        error: Arc<OnceLock<SessionError>>,
-    ) -> Self {
+    fn new(conn: quinn::Connection, session_id: VarInt, error: Arc<CloseReason>) -> Self {
         // Create a stream that just outputs new streams, so it's easy to call from poll.
         let accept_uni = Box::pin(futures::stream::unfold(conn.clone(), |conn| async {
             Some((conn.accept_uni().await, conn))
@@ -567,162 +730,122 @@ impl SessionAccept {
         Self {
             session_id,
             error,
-
-            qpack_decoder: None,
-            qpack_encoder: None,
-
-            accept_uni,
-            accept_bi,
-
-            pending_uni: FuturesUnordered::new(),
-            pending_bi: FuturesUnordered::new(),
-
-            bi_wakers: Vec::new(),
-            uni_wakers: Vec::new(),
+            uni: Bridge::new(Uni {
+                incoming: accept_uni,
+                pending: FuturesUnordered::new(),
+            }),
+            bi: Bridge::new(Bi {
+                incoming: accept_bi,
+                pending: FuturesUnordered::new(),
+            }),
         }
     }
 
-    // This is poll-based because we accept and decode streams in parallel.
-    // In async land I would use tokio::JoinSet, but that requires a runtime.
-    // It's better to use FuturesUnordered instead because it's agnostic.
-    pub fn poll_accept_uni(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<RecvStream, SessionError>> {
-        loop {
+    fn poll_accept_uni(&self, waiter: &Waiter) -> Poll<Result<RecvStream, SessionError>> {
+        poll_accept(&self.uni, waiter, |state, cx| loop {
             // Accept any new streams.
-            if let Poll::Ready(Some(res)) = self.accept_uni.poll_next_unpin(cx) {
+            if let Poll::Ready(Some(res)) = state.incoming.poll_next_unpin(cx) {
                 // Start decoding the header and add the future to the list of pending streams.
                 let recv = match res {
                     Ok(recv) => recv,
                     Err(e) => {
-                        for waker in self.uni_wakers.drain(..) {
-                            waker.wake();
-                        }
                         return Poll::Ready(Err(e.into()));
                     }
                 };
                 let pending = Self::decode_uni(recv, self.session_id);
-                self.pending_uni.push(Box::pin(pending));
+                state.pending.push(Box::pin(pending));
 
                 continue;
             }
 
             // Poll the list of pending streams.
-            let (typ, recv) = match self.pending_uni.poll_next_unpin(cx) {
+            let res = match state.pending.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(res))) => res,
                 Poll::Ready(Some(Err(err))) => {
-                    // Ignore the error, the stream was probably reset early.
-                    tracing::warn!(?err, "failed to decode unidirectional stream");
+                    log_header_error(err, "unidirectional");
                     continue;
                 }
-                Poll::Ready(None) | Poll::Pending => {
-                    if !self.uni_wakers.iter().any(|w| w.will_wake(cx.waker())) {
-                        self.uni_wakers.push(cx.waker().clone());
-                    }
-                    return Poll::Pending;
-                }
+                Poll::Ready(None) | Poll::Pending => return Poll::Pending,
             };
 
-            // Decide if we keep looping based on the type.
-            match typ {
-                StreamUni::WEBTRANSPORT => {
-                    let recv = RecvStream::new(recv, self.error.clone());
-                    for waker in self.uni_wakers.drain(..) {
-                        waker.wake();
-                    }
-                    return Poll::Ready(Ok(recv));
-                }
-                StreamUni::QPACK_DECODER => {
-                    self.qpack_decoder = Some(recv);
-                }
-                StreamUni::QPACK_ENCODER => {
-                    self.qpack_encoder = Some(recv);
-                }
-                _ => {
-                    // ignore unknown streams
-                    tracing::debug!(?typ, "ignoring unknown unidirectional stream");
-                }
+            if let Some(recv) = res {
+                let recv = RecvStream::new(recv, self.error.clone(), false);
+                return Poll::Ready(Ok(recv));
             }
-        }
+
+            // Keep looping if it's a stream we want to ignore.
+        })
     }
 
-    // Reads the stream header, returning the stream type.
+    // Reads the stream header, returning Some if it's a WebTransport stream. The peer's QPACK
+    // streams are discarded until they end, so they stay pending for the session's life.
     async fn decode_uni(
         mut recv: quinn::RecvStream,
         expected_session: VarInt,
-    ) -> Result<(StreamUni, quinn::RecvStream), SessionError> {
+    ) -> Result<Option<quinn::RecvStream>, SessionError> {
         // Read the VarInt at the start of the stream.
-        let typ = VarInt::read(&mut recv)
-            .await
-            .map_err(|_| WebTransportError::UnknownSession)?;
-        let typ = StreamUni(typ);
+        let typ = StreamUni(read_varint(&mut recv).await?);
 
-        if typ == StreamUni::WEBTRANSPORT {
-            // Read the session_id and validate it
-            let session_id = VarInt::read(&mut recv)
-                .await
-                .map_err(|_| WebTransportError::UnknownSession)?;
-            if session_id != expected_session {
-                return Err(WebTransportError::UnknownSession.into());
+        match typ {
+            StreamUni::WEBTRANSPORT => {}
+            StreamUni::QPACK_ENCODER | StreamUni::QPACK_DECODER => {
+                discard(recv).await;
+                return Ok(None);
+            }
+            _ => {
+                tracing::debug!(?typ, "ignoring unknown unidirectional stream");
+                return Ok(None);
             }
         }
 
-        // We need to keep a reference to the qpack streams if the endpoint (incorrectly) creates them, so return everything.
-        Ok((typ, recv))
+        // Read the session ID and validate it.
+        let session_id = read_varint(&mut recv).await?;
+        if session_id != expected_session {
+            return Err(WebTransportError::UnknownSession.into());
+        }
+
+        Ok(Some(recv))
     }
 
-    pub fn poll_accept_bi(
-        &mut self,
-        cx: &mut Context<'_>,
+    fn poll_accept_bi(
+        &self,
+        waiter: &Waiter,
     ) -> Poll<Result<(SendStream, RecvStream), SessionError>> {
-        loop {
+        poll_accept(&self.bi, waiter, |state, cx| loop {
             // Accept any new streams.
-            if let Poll::Ready(Some(res)) = self.accept_bi.poll_next_unpin(cx) {
+            if let Poll::Ready(Some(res)) = state.incoming.poll_next_unpin(cx) {
                 // Start decoding the header and add the future to the list of pending streams.
                 let (send, recv) = match res {
                     Ok(pair) => pair,
                     Err(e) => {
-                        for waker in self.bi_wakers.drain(..) {
-                            waker.wake();
-                        }
                         return Poll::Ready(Err(e.into()));
                     }
                 };
                 let pending = Self::decode_bi(send, recv, self.session_id);
-                self.pending_bi.push(Box::pin(pending));
+                state.pending.push(Box::pin(pending));
 
                 continue;
             }
 
             // Poll the list of pending streams.
-            let res = match self.pending_bi.poll_next_unpin(cx) {
+            let res = match state.pending.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(res))) => res,
                 Poll::Ready(Some(Err(err))) => {
-                    // Ignore the error, the stream was probably reset early.
-                    tracing::warn!(?err, "failed to decode bidirectional stream");
+                    log_header_error(err, "bidirectional");
                     continue;
                 }
-                Poll::Ready(None) | Poll::Pending => {
-                    if !self.bi_wakers.iter().any(|w| w.will_wake(cx.waker())) {
-                        self.bi_wakers.push(cx.waker().clone());
-                    }
-                    return Poll::Pending;
-                }
+                Poll::Ready(None) | Poll::Pending => return Poll::Pending,
             };
 
             if let Some((send, recv)) = res {
                 // Wrap the streams in our own types for correct error codes.
-                let send = SendStream::new(send, self.error.clone());
-                let recv = RecvStream::new(recv, self.error.clone());
-                for waker in self.bi_wakers.drain(..) {
-                    waker.wake();
-                }
+                let send = SendStream::new(send, self.error.clone(), false);
+                let recv = RecvStream::new(recv, self.error.clone(), false);
                 return Poll::Ready(Ok((send, recv)));
             }
 
             // Keep looping if it's a stream we want to ignore.
-        }
+        })
     }
 
     // Reads the stream header, returning Some if it's a WebTransport stream.
@@ -731,18 +854,14 @@ impl SessionAccept {
         mut recv: quinn::RecvStream,
         expected_session: VarInt,
     ) -> Result<Option<(quinn::SendStream, quinn::RecvStream)>, SessionError> {
-        let typ = VarInt::read(&mut recv)
-            .await
-            .map_err(|_| WebTransportError::UnknownSession)?;
+        let typ = read_varint(&mut recv).await?;
         if Frame(typ) != Frame::WEBTRANSPORT {
             tracing::debug!(?typ, "ignoring unknown bidirectional stream");
             return Ok(None);
         }
 
         // Read the session ID and validate it.
-        let session_id = VarInt::read(&mut recv)
-            .await
-            .map_err(|_| WebTransportError::UnknownSession)?;
+        let session_id = read_varint(&mut recv).await?;
         if session_id != expected_session {
             return Err(WebTransportError::UnknownSession.into());
         }
@@ -751,9 +870,46 @@ impl SessionAccept {
     }
 }
 
+// Read a critical HTTP/3 stream to its end, discarding it. We advertise no QPACK dynamic table
+// and act on no control frame after SETTINGS, but dropping the stream would send STOP_SENDING,
+// which the peer must treat as a connection error, and leaving it unread would hold a whole
+// receive window of the peer's data for the life of the session.
+async fn discard(mut recv: quinn::RecvStream) {
+    while let Ok(Some(_)) = recv.read_chunk(usize::MAX, true).await {}
+}
+
+// Read a stream header VarInt, keeping the read's real cause. `VarInt::read` reports any
+// failure as a truncation, which would hide a stream the peer reset before its header
+// arrived.
+async fn read_varint(recv: &mut quinn::RecvStream) -> Result<VarInt, WebTransportError> {
+    let mut buf = [0u8; 8];
+    recv.read_exact(&mut buf[..1]).await?;
+
+    // The first two bits encode the length.
+    let size = 1 << (buf[0] >> 6);
+    recv.read_exact(&mut buf[1..size]).await?;
+
+    Ok(VarInt::decode(&mut &buf[..size]).expect("a complete varint"))
+}
+
+// Without reliable reset, a stream the peer resets early loses its header with it, which
+// is routine for some applications. Anything else is a misbehaving peer.
+fn log_header_error(err: SessionError, direction: &'static str) {
+    match err {
+        SessionError::WebTransportError(WebTransportError::ReadError(
+            quinn::ReadExactError::ReadError(
+                quinn::ReadError::Reset(_) | quinn::ReadError::ConnectionLost(_),
+            ),
+        )) => tracing::debug!(?err, direction, "stream closed before its header"),
+        _ => tracing::warn!(?err, direction, "failed to decode stream header"),
+    }
+}
+
+/// A snapshot of transport statistics for the session.
 pub struct SessionStats {
     stats: quinn::ConnectionStats,
     rtt: std::time::Duration,
+    pacing_rate: Option<u64>,
 }
 
 impl web_transport_trait::Stats for SessionStats {
@@ -786,6 +942,10 @@ impl web_transport_trait::Stats for SessionStats {
     }
 
     fn estimated_send_rate(&self) -> Option<u64> {
+        // BBR reports 0 until its first rate sample.
+        if let Some(pacing_rate) = self.pacing_rate.filter(|rate| *rate > 0) {
+            return Some(pacing_rate);
+        }
         let rtt_secs = self.rtt.as_secs_f64();
         if self.stats.path.cwnd > 0 && rtt_secs > 0.0 {
             Some((self.stats.path.cwnd as f64 * 8.0 / rtt_secs) as u64)
@@ -837,11 +997,1160 @@ impl web_transport_trait::Session for Session {
     }
 
     fn protocol(&self) -> Option<&str> {
-        self.response.protocol.as_deref()
+        Self::protocol(self)
     }
 
-    #[allow(refining_impl_trait)]
-    fn stats(&self) -> SessionStats {
+    fn stats(&self) -> impl web_transport_trait::Stats {
         Self::stats(self)
     }
 }
+
+impl Session {
+    // Max priority for the header so the application cannot queue lower-priority
+    // data in front of it, then back to the default.
+    async fn write_header(
+        send: &mut quinn::SendStream,
+        header: &[u8],
+        error: &CloseReason,
+    ) -> Result<(), SessionError> {
+        send.set_priority(i32::MAX).ok();
+        Self::write_full(send, header)
+            .await
+            .map_err(|e| error.map(e))?;
+        send.set_priority(0).ok();
+        Ok(())
+    }
+
+    // Open plus stream-header write, over owned arguments so the result can live in
+    // a retained future.
+    async fn open_uni_owned(
+        conn: quinn::Connection,
+        header: Bytes,
+        error: Arc<CloseReason>,
+        raw: bool,
+    ) -> Result<SendStream, SessionError> {
+        let mut send = conn.open_uni().await.map_err(|e| error.map(e))?;
+
+        Self::write_header(&mut send, &header, &error).await?;
+        Ok(SendStream::new(send, error, raw))
+    }
+
+    async fn open_bi_owned(
+        conn: quinn::Connection,
+        header: Bytes,
+        error: Arc<CloseReason>,
+        raw: bool,
+    ) -> Result<(SendStream, RecvStream), SessionError> {
+        let (mut send, recv) = conn.open_bi().await.map_err(|e| error.map(e))?;
+
+        Self::write_header(&mut send, &header, &error).await?;
+        Ok((
+            SendStream::new(send, error.clone(), raw),
+            RecvStream::new(recv, error, raw),
+        ))
+    }
+
+    fn send_datagram_framed(
+        &mut self,
+        cx: &mut Context<'_>,
+        payload: &[u8],
+    ) -> Poll<Result<(), SessionError>> {
+        // Resume an in-flight send before touching `payload`. Framing first would
+        // allocate on every poll and then discard it, and would quietly ignore a
+        // caller that retried with a different datagram — the retained future
+        // already owns the one it started with.
+        if let Some(result) = self.op_send_datagram.poll_pending(cx) {
+            return result;
+        }
+
+        let conn = self.conn.clone();
+        // Quinn's datagram API needs an owned `Bytes` either way, and the HTTP/3 path
+        // has to copy regardless to prepend the session ID.
+        let payload = Self::frame_datagram(&self.header_datagram, payload);
+        let error = self.error.clone();
+
+        // `send_datagram_wait` is what makes this pollable rather than a drop: it
+        // parks until the transport has room. Retained, because its `Notify`
+        // registration lives in the future.
+        self.op_send_datagram.poll(cx, move || async move {
+            conn.send_datagram_wait(payload)
+                .await
+                .map_err(|e| error.map(e))
+        })
+    }
+
+    // Prepend the session ID.
+    //
+    // Unfortunately, we need to allocate/copy each datagram because of the Quinn API.
+    // Pls go +1 if you care: https://github.com/quinn-rs/quinn/issues/1724
+    fn frame_datagram(header: &Bytes, data: &[u8]) -> Bytes {
+        let mut buf = BytesMut::with_capacity(header.len() + data.len());
+        buf.extend_from_slice(header);
+        buf.extend_from_slice(data);
+        buf.into()
+    }
+
+    async fn read_datagram_owned(
+        conn: quinn::Connection,
+        session_id: Option<VarInt>,
+        error: Arc<CloseReason>,
+    ) -> Result<Bytes, SessionError> {
+        let mut datagram = conn.read_datagram().await.map_err(|e| error.map(e))?;
+
+        let mut cursor = Cursor::new(&datagram);
+
+        if let Some(session_id) = session_id {
+            // We have to check and strip the session ID from the datagram.
+            let actual_id =
+                VarInt::decode(&mut cursor).map_err(|_| WebTransportError::UnknownSession)?;
+            if actual_id != session_id {
+                return Err(WebTransportError::UnknownSession.into());
+            }
+        }
+
+        // Return the datagram without the session ID.
+        Ok(datagram.split_off(cursor.position() as usize))
+    }
+}
+
+impl web_transport_trait::poll::Session for Session {
+    type SendStream = SendStream;
+    type RecvStream = RecvStream;
+    type Error = SessionError;
+
+    // Accept forwards natively: `SessionAccept` already drives a persistent stream and
+    // keeps a waiter list, so the only thing to retain is our registration in it.
+    fn poll_accept_uni(&mut self, cx: &mut Context<'_>) -> Poll<Result<RecvStream, SessionError>> {
+        if let Some(accept) = &self.accept {
+            return self
+                .parked_accept_uni
+                .poll(cx, |waiter| accept.poll_accept_uni(waiter));
+        }
+
+        let conn = self.conn.clone();
+        let error = self.error.clone();
+
+        self.op_accept_uni.poll(cx, move || async move {
+            let recv = conn.accept_uni().await.map_err(|e| error.map(e))?;
+            Ok(RecvStream::new(recv, error, true))
+        })
+    }
+
+    fn poll_accept_bi(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(SendStream, RecvStream), SessionError>> {
+        if let Some(accept) = &self.accept {
+            return self
+                .parked_accept_bi
+                .poll(cx, |waiter| accept.poll_accept_bi(waiter));
+        }
+
+        let conn = self.conn.clone();
+        let error = self.error.clone();
+
+        self.op_accept_bi.poll(cx, move || async move {
+            let (send, recv) = conn.accept_bi().await.map_err(|e| error.map(e))?;
+            Ok((
+                SendStream::new(send, error.clone(), true),
+                RecvStream::new(recv, error, true),
+            ))
+        })
+    }
+
+    fn poll_open_uni(&mut self, cx: &mut Context<'_>) -> Poll<Result<SendStream, SessionError>> {
+        let conn = self.conn.clone();
+        let header = self.header_uni.clone();
+        let error = self.error.clone();
+        let raw = self.is_raw();
+
+        self.op_open_uni.poll(cx, move || async move {
+            Session::open_uni_owned(conn, header, error, raw).await
+        })
+    }
+
+    fn poll_open_bi(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(SendStream, RecvStream), SessionError>> {
+        let conn = self.conn.clone();
+        let header = self.header_bi.clone();
+        let error = self.error.clone();
+        let raw = self.is_raw();
+
+        self.op_open_bi.poll(cx, move || async move {
+            Session::open_bi_owned(conn, header, error, raw).await
+        })
+    }
+
+    fn poll_send_datagram(
+        &mut self,
+        cx: &mut Context<'_>,
+        payload: &[u8],
+    ) -> Poll<Result<(), SessionError>> {
+        self.send_datagram_framed(cx, payload)
+    }
+
+    fn poll_recv_datagram(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes, SessionError>> {
+        let conn = self.conn.clone();
+        let session_id = self.session_id;
+        let error = self.error.clone();
+
+        self.op_recv_datagram.poll(cx, move || {
+            Session::read_datagram_owned(conn, session_id, error)
+        })
+    }
+
+    fn max_datagram_size(&self) -> usize {
+        Self::max_datagram_size(self)
+    }
+
+    fn protocol(&self) -> Option<&str> {
+        Self::protocol(self)
+    }
+
+    fn close(&mut self, code: u32, reason: &str) {
+        Self::close(self, code, reason.as_bytes());
+    }
+
+    fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<SessionError> {
+        let conn = self.conn.clone();
+        let error = self.error.clone();
+
+        self.op_closed
+            .poll(cx, move || async move { error.map(conn.closed().await) })
+    }
+
+    fn stats(&self) -> impl web_transport_trait::Stats {
+        Self::stats(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::Ipv4Addr, sync::Arc};
+
+    use rcgen::{CertifiedKey, KeyPair};
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    use super::*;
+
+    const SESSION: VarInt = VarInt::from_u32(0);
+
+    /// A connected client and server QUIC connection, plus the endpoints that drive them.
+    async fn pair() -> (quinn::Connection, quinn::Connection, [quinn::Endpoint; 2]) {
+        pair_with(Default::default()).await
+    }
+
+    /// [`pair`], with the client using `transport`.
+    async fn pair_with(
+        transport: quinn::TransportConfig,
+    ) -> (quinn::Connection, quinn::Connection, [quinn::Endpoint; 2]) {
+        pair_with_transports(transport, Default::default()).await
+    }
+
+    async fn pair_with_transports(
+        transport: quinn::TransportConfig,
+        server_transport: quinn::TransportConfig,
+    ) -> (quinn::Connection, quinn::Connection, [quinn::Endpoint; 2]) {
+        let CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(KeyPair::serialize_der(
+            &signing_key,
+        )));
+
+        let provider = crate::crypto::default_provider();
+        let server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .unwrap();
+        let mut server_config = crate::crypto::server_config(Arc::new(
+            crate::crypto::QuicServerConfig::try_from(server_tls).unwrap(),
+        ))
+        .unwrap();
+        server_config.transport_config(Arc::new(server_transport));
+        let server = quinn::Endpoint::new(
+            crate::crypto::endpoint_config().unwrap(),
+            Some(server_config),
+            std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut client_config = quinn::ClientConfig::new(Arc::new(
+            crate::crypto::QuicClientConfig::try_from(client_tls).unwrap(),
+        ));
+        client_config.transport_config(Arc::new(transport));
+        let mut client = quinn::Endpoint::new(
+            crate::crypto::endpoint_config().unwrap(),
+            None,
+            std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap();
+        client.set_default_client_config(client_config);
+        let endpoints = [client, server];
+        let (client_conn, server_conn) = reconnect(&endpoints).await;
+        (client_conn, server_conn, endpoints)
+    }
+
+    async fn reconnect(endpoints: &[quinn::Endpoint; 2]) -> (quinn::Connection, quinn::Connection) {
+        let connecting = endpoints[0]
+            .connect(endpoints[1].local_addr().unwrap(), "localhost")
+            .unwrap();
+        let accept = async { endpoints[1].accept().await.unwrap().await.unwrap() };
+        tokio::join!(async { connecting.await.unwrap() }, accept)
+    }
+
+    /// A peer that retains CONNECT without running a capsule reader.
+    async fn http3(
+        client: quinn::Connection,
+        server: &quinn::Connection,
+    ) -> (Session, Settings, Connected) {
+        let peer = async {
+            let settings = Settings::connect(server).await.unwrap();
+            let connect = crate::Connecting::accept(server)
+                .await
+                .unwrap()
+                .respond(http::StatusCode::OK)
+                .await
+                .unwrap();
+            (settings, connect)
+        };
+        let (session, (settings, connect)) = tokio::join!(
+            Session::connect(client, url::Url::parse("https://localhost/").unwrap()),
+            peer
+        );
+        (session.unwrap(), settings, connect)
+    }
+
+    async fn http3_pair() -> (Session, Connected, quinn::Connection, [quinn::Endpoint; 2]) {
+        let (client, server, endpoints) = pair().await;
+        let (session, _settings, connect) = http3(client, &server).await;
+        (session, connect, server, endpoints)
+    }
+
+    // The error is held by the capsule reader, but not its cancellation handle.
+    // Once frontend handles and streams are gone, its weak ownership proves task completion.
+    async fn reader_released<T>(error: std::sync::Weak<T>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while error.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("capsule reader retained the connection's state");
+    }
+
+    #[tokio::test]
+    async fn final_http3_session_drop_closes_with_connect_open() {
+        let (session, _connect, peer, _endpoints) = http3_pair().await;
+        let native = session.conn.clone();
+        let reader = Arc::downgrade(&session.error);
+        drop(session);
+        assert!(
+            native.close_reason().is_some(),
+            "final Session drop did not close"
+        );
+        reader_released(reader).await;
+        tokio::time::timeout(Duration::from_secs(5), peer.closed())
+            .await
+            .expect("peer did not observe final Session drop");
+    }
+
+    #[tokio::test]
+    async fn final_raw_session_drop_closes_with_native_handle_retained() {
+        let (native, peer, _endpoints) = pair().await;
+        let session = Session::raw(native.clone());
+        drop(session);
+        assert!(
+            native.close_reason().is_some(),
+            "native handles kept the Session alive"
+        );
+        tokio::time::timeout(Duration::from_secs(5), peer.closed())
+            .await
+            .expect("peer did not observe final Session drop");
+    }
+
+    #[tokio::test]
+    async fn only_session_clones_own_the_connection() {
+        for raw in [false, true] {
+            let (client, peer, _endpoints) = pair().await;
+            let (session, _http3) = if raw {
+                (Session::raw(client), None)
+            } else {
+                let (session, settings, connect) = http3(client, &peer).await;
+                (session, Some((settings, connect)))
+            };
+            let clone = session.clone();
+            let native = session.conn.clone();
+            let reader = Arc::downgrade(&session.error);
+            drop(session);
+            assert!(native.close_reason().is_none());
+            clone.send_datagram(Bytes::from_static(b"alive")).unwrap();
+            let datagram = tokio::time::timeout(Duration::from_secs(5), peer.read_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(datagram.ends_with(b"alive"));
+
+            // Both stream halves and a native connection outlive the final Session.
+            let (mut send, recv) = clone.open_bi().await.unwrap();
+            send.write_all(b"alive").await.unwrap();
+            let (_peer_send, mut peer_recv) = peer.accept_bi().await.unwrap();
+            let mut bytes = vec![0; if raw { 5 } else { 8 }];
+            peer_recv.read_exact(&mut bytes).await.unwrap();
+            assert!(bytes.ends_with(b"alive"));
+            drop(clone);
+            assert!(native.close_reason().is_some());
+            assert!(send.write_all(b"closed").await.is_err());
+            drop((send, recv));
+            reader_released(reader).await;
+            tokio::time::timeout(Duration::from_secs(5), peer.closed())
+                .await
+                .unwrap();
+        }
+    }
+
+    type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    // Holds spawned close tasks so tests choose exactly when they are polled or cancelled.
+    #[derive(Default)]
+    struct CapturedRuntime {
+        tasks: Mutex<Vec<Task>>,
+    }
+
+    impl fmt::Debug for CapturedRuntime {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("CapturedRuntime")
+        }
+    }
+
+    impl CapturedRuntime {
+        fn take(&self) -> Task {
+            let mut tasks = self.tasks.lock().unwrap();
+            assert_eq!(tasks.len(), 1, "close started more than once");
+            tasks.pop().unwrap()
+        }
+    }
+
+    impl quinn::Runtime for CapturedRuntime {
+        fn new_timer(&self, deadline: std::time::Instant) -> Pin<Box<dyn quinn::AsyncTimer>> {
+            quinn::TokioRuntime.new_timer(deadline)
+        }
+        fn spawn(&self, future: Task) {
+            self.tasks.lock().unwrap().push(future);
+        }
+        fn wrap_udp_socket(
+            &self,
+            socket: std::net::UdpSocket,
+        ) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+            quinn::TokioRuntime.wrap_udp_socket(socket)
+        }
+        fn now(&self) -> std::time::Instant {
+            quinn::TokioRuntime.now()
+        }
+    }
+
+    fn assert_peer_close(error: quinn::ConnectionError, code: u32, reason: &[u8]) {
+        let quinn::ConnectionError::ApplicationClosed(close) = error else {
+            panic!("unexpected peer error: {error:?}");
+        };
+        assert_eq!(
+            close.error_code,
+            crate::error::encode_stream_code(code, false)
+        );
+        assert_eq!(close.reason, reason);
+    }
+
+    #[tokio::test]
+    async fn close_without_detectable_runtime_closes_synchronously() {
+        let (session, _connect, peer, _endpoints) = http3_pair().await;
+        let native = session.conn.clone();
+        let reader = Arc::downgrade(&session.error);
+        session.close_on(42, b"first", None);
+        assert!(native.close_reason().is_some());
+        drop(session);
+        reader_released(reader).await;
+        assert_peer_close(peer.closed().await, 42, b"first");
+    }
+
+    #[tokio::test]
+    async fn cancelled_close_before_first_poll_preserves_first_reason() {
+        let (session, _connect, peer, _endpoints) = http3_pair().await;
+        let native = session.conn.clone();
+        let reader = Arc::downgrade(&session.error);
+        let runtime = Arc::new(CapturedRuntime::default());
+        session.close_on(42, b"first", Some(runtime.clone()));
+        session.close_on(43, b"second", Some(runtime.clone()));
+        let task = runtime.take();
+        drop(session);
+        assert!(
+            native.close_reason().is_none(),
+            "final drop interrupted graceful close"
+        );
+        drop(task); // Never polled, including the first statement of its async body.
+        assert!(native.close_reason().is_some());
+        reader_released(reader).await;
+        let error = tokio::time::timeout(Duration::from_secs(5), peer.closed())
+            .await
+            .unwrap();
+        assert_peer_close(error, 42, b"first");
+    }
+
+    #[tokio::test]
+    async fn cancelled_close_while_waiting_for_peer() {
+        let (session, connect, peer, _endpoints) = http3_pair().await;
+        let native = session.conn.clone();
+        let reader = Arc::downgrade(&session.error);
+        let runtime = Arc::new(CapturedRuntime::default());
+        session.close_on(42, b"first", Some(runtime.clone()));
+        let mut task = runtime.take();
+        assert!(futures::poll!(&mut task).is_pending());
+        let capsule =
+            tokio::time::timeout(Duration::from_secs(5), Session::read_capsules(connect.recv))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(capsule, (42, "first".into()));
+        drop(session);
+        assert!(native.close_reason().is_none());
+        drop(task);
+        assert!(native.close_reason().is_some());
+        reader_released(reader).await;
+        assert_peer_close(peer.closed().await, 42, b"first");
+    }
+
+    #[tokio::test]
+    async fn local_close_preserves_http3_peer_error_before_reader_records_it() {
+        let (session, _connect, peer, _endpoints) = http3_pair().await;
+        let native = session.conn.clone();
+        let reader = Arc::downgrade(&session.error);
+        // Model a reader that has not recorded closure: cancellation prevents it
+        // from winning the first-reason race after the peer closes the connection.
+        session
+            .owner
+            .close
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .reader
+            .as_ref()
+            .unwrap()
+            .abort();
+        peer.close(crate::error::encode_stream_code(99, false), b"peer");
+        native.closed().await;
+        assert!(session.error.get().is_none());
+        let runtime = Arc::new(CapturedRuntime::default());
+        session.close_on(1, b"local", Some(runtime.clone()));
+        assert!(runtime.tasks.lock().unwrap().is_empty());
+        assert!(
+            matches!(session.close_reason(), Some(SessionError::WebTransportError(WebTransportError::Closed(99, reason))) if reason == "peer")
+        );
+        drop(session);
+        reader_released(reader).await;
+    }
+
+    #[tokio::test]
+    async fn reader_preserves_observed_peer_error() {
+        let (client, peer, _endpoints) = pair().await;
+        let (mut send, recv) = client.open_bi().await.unwrap();
+        send.write_all(b"connect").await.unwrap();
+        let _connect = peer.accept_bi().await.unwrap();
+        let error = Arc::new(CloseReason::http3());
+        peer.close(crate::error::encode_stream_code(99, false), b"peer");
+        let observed = client.closed().await;
+        Session::run_recv(client.clone(), recv, error.clone()).await;
+        assert_peer_close(client.close_reason().unwrap(), 99, b"peer");
+        assert!(
+            matches!(error.get(), Some(SessionError::WebTransportError(WebTransportError::Closed(99, reason))) if reason == "peer")
+        );
+        assert_eq!(
+            client.close_reason().unwrap().to_string(),
+            observed.to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_preserves_observed_peer_error() {
+        let (session, _connect, peer, _endpoints) = http3_pair().await;
+        let native = session.conn.clone();
+        let reader = Arc::downgrade(&session.error);
+        let runtime = Arc::new(CapturedRuntime::default());
+        session.close_on(42, b"local", Some(runtime.clone()));
+        let task = runtime.take();
+        peer.close(crate::error::encode_stream_code(99, false), b"peer");
+        let observed = native.closed().await;
+        assert_peer_close(observed.clone(), 99, b"peer");
+        drop(task);
+        assert_eq!(
+            native.close_reason().unwrap().to_string(),
+            observed.to_string()
+        );
+        drop(session);
+        reader_released(reader).await;
+    }
+
+    #[tokio::test]
+    async fn explicit_close_survives_final_drop_and_delivers_capsule() {
+        let (session, connect, peer, _endpoints) = http3_pair().await;
+        let native = session.conn.clone();
+        let reader = Arc::downgrade(&session.error);
+        let control = Arc::downgrade(
+            session
+                .owner
+                .close
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                ._control
+                .as_ref()
+                .unwrap(),
+        );
+        session.close(42, b"first");
+        session.close(43, b"second");
+        drop(session);
+        assert!(native.close_reason().is_none());
+        assert!(
+            control.strong_count() > 0,
+            "final drop closed the HTTP/3 control stream"
+        );
+        let capsule =
+            tokio::time::timeout(Duration::from_secs(5), Session::read_capsules(connect.recv))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(capsule, (42, "first".into()));
+        peer.close(0u32.into(), b"ack");
+        native.closed().await;
+        reader_released(reader).await;
+        reader_released(control).await;
+    }
+
+    fn small_window() -> quinn::TransportConfig {
+        let mut transport = quinn::TransportConfig::default();
+        transport.stream_receive_window(critical_streams::WINDOW.into());
+        transport
+    }
+
+    #[tokio::test]
+    async fn drains_peer_control_stream() {
+        let (client, peer, _endpoints) = pair_with(small_window()).await;
+        let (session, mut settings, _connect) = http3(client, &peer).await;
+        critical_streams::check_control(&session, &peer, &mut settings.send).await;
+    }
+
+    #[tokio::test]
+    async fn drains_peer_qpack_streams() {
+        let (client, peer, _endpoints) = pair_with(small_window()).await;
+        let (session, _settings, _connect) = http3(client, &peer).await;
+        critical_streams::check_qpack(&session, &peer).await;
+    }
+
+    #[tokio::test]
+    async fn graceful_close_retains_peer_qpack_streams() {
+        let (session, connect, peer, _endpoints) = http3_pair().await;
+        let mut encoder = peer.open_uni().await.unwrap();
+        let mut decoder = peer.open_uni().await.unwrap();
+        encoder.write_all(&[0x02]).await.unwrap();
+        decoder.write_all(&[0x03]).await.unwrap();
+        let accept = session.accept.as_ref().unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            kio::wait(|waiter| {
+                assert!(accept.poll_accept_uni(waiter).is_pending());
+                if accept.uni.lock().pending.len() == 2 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let accept = Arc::downgrade(accept);
+        let runtime = Arc::new(CapturedRuntime::default());
+        session.close_on(42, b"first", Some(runtime.clone()));
+        let task = runtime.take();
+        drop(session);
+        assert!(
+            accept.strong_count() > 0,
+            "final drop released the critical QPACK streams"
+        );
+        let receive = async {
+            let capsule = Session::read_capsules(connect.recv).await.unwrap();
+            let encoder_stopped = encoder.stopped();
+            let decoder_stopped = decoder.stopped();
+            futures::pin_mut!(encoder_stopped, decoder_stopped);
+            assert!(futures::poll!(encoder_stopped).is_pending());
+            assert!(futures::poll!(decoder_stopped).is_pending());
+            peer.close(0u32.into(), b"ack");
+            capsule
+        };
+        let (_, capsule) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(task, receive)
+        })
+        .await
+        .unwrap();
+        assert_eq!(capsule, (42, "first".into()));
+        assert_eq!(accept.strong_count(), 0);
+    }
+
+    // The capsule is larger than the peer's CONNECT receive credit and the peer never reads it.
+    async fn blocked_close() -> (
+        Session,
+        Connected,
+        quinn::Connection,
+        [quinn::Endpoint; 2],
+        Task,
+    ) {
+        let mut transport = quinn::TransportConfig::default();
+        transport.send_window(4096);
+        let mut peer_transport = quinn::TransportConfig::default();
+        peer_transport.stream_receive_window(4096u32.into());
+        let (client, peer, endpoints) = pair_with_transports(transport, peer_transport).await;
+        let (session, _settings, connect) = http3(client, &peer).await;
+        let runtime = Arc::new(CapturedRuntime::default());
+        session.close_on(42, &vec![b'x'; 65536], Some(runtime.clone()));
+        let task = runtime.take();
+        (session, connect, peer, endpoints, task)
+    }
+
+    #[tokio::test]
+    async fn cancelled_close_during_blocked_capsule_write() {
+        let (session, _connect, peer, _endpoints, mut task) = blocked_close().await;
+        assert!(futures::poll!(&mut task).is_pending());
+        // A blocked write has not reached FIN. The peer retains its receive stream.
+        let native = session.conn.clone();
+        let reader = Arc::downgrade(&session.error);
+        drop(session);
+        assert!(native.close_reason().is_none());
+        drop(task);
+        assert!(native.close_reason().is_some());
+        reader_released(reader).await;
+        tokio::time::timeout(Duration::from_secs(5), peer.closed())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn graceful_close_timeout_covers_blocked_write_and_peer_wait() {
+        for blocked in [false, true] {
+            let (session, _connect, peer, _endpoints, mut task) = if blocked {
+                blocked_close().await
+            } else {
+                let (session, connect, peer, endpoints) = http3_pair().await;
+                let runtime = Arc::new(CapturedRuntime::default());
+                session.close_on(42, b"first", Some(runtime.clone()));
+                (session, connect, peer, endpoints, runtime.take())
+            };
+            let native = session.conn.clone();
+            let reader = Arc::downgrade(&session.error);
+            tokio::time::pause();
+            assert!(futures::poll!(&mut task).is_pending());
+            drop(session);
+            assert!(native.close_reason().is_none());
+            // The production timeout is max(3 * RTT, 100ms); advance controlled time beyond it.
+            tokio::time::advance(Duration::from_secs(1)).await;
+            task.await;
+            assert!(native.close_reason().is_some());
+            tokio::time::resume();
+            reader_released(reader).await;
+            tokio::time::timeout(Duration::from_secs(5), peer.closed())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn runtime_drop_cancels_yielded_close_and_releases_reader() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (native, reader, abort, endpoints) = runtime.block_on(async {
+            let (session, _connect, _peer, endpoints) = http3_pair().await;
+            let native = session.conn.clone();
+            let reader = Arc::downgrade(&session.error);
+            let abort = session
+                .owner
+                .close
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .reader
+                .clone()
+                .unwrap();
+            session.close(42, b"first");
+            drop(session);
+            // Let the spawned task yield while waiting for peer closure.
+            tokio::task::yield_now().await;
+            assert!(native.close_reason().is_none());
+            (native, reader, abort, endpoints)
+        });
+        // The close future is pending before runtime shutdown. Its drop must both
+        // wake connection waiters and request reader cancellation locally.
+        let mut closed = Box::pin(native.closed());
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(closed.as_mut().poll(&mut cx).is_pending());
+        assert!(!abort.is_aborted());
+        drop(runtime);
+        assert!(abort.is_aborted());
+        assert!(closed.as_mut().poll(&mut cx).is_ready());
+        drop(closed);
+        assert!(native.close_reason().is_some());
+        assert_eq!(reader.strong_count(), 0, "runtime retained the reader");
+        drop((native, endpoints));
+    }
+
+    #[tokio::test]
+    async fn repeated_close_cycles_return_endpoints_to_baseline() {
+        let (client, peer, endpoints) = pair().await;
+        drop((client, peer));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(endpoints[0].wait_idle(), endpoints[1].wait_idle());
+        })
+        .await
+        .unwrap();
+        let baseline = endpoints.each_ref().map(|e| e.open_connections());
+        for _ in 0..3 {
+            for mode in 0..3 {
+                let (client, peer) = reconnect(&endpoints).await;
+                let (session, settings, connect) = http3(client, &peer).await;
+                let mut connect = Some(connect);
+                let native = session.conn.clone();
+                let reader = Arc::downgrade(&session.error);
+                match mode {
+                    0 => drop(session),
+                    1 => {
+                        session.close(42, b"bye");
+                        drop(session);
+                        assert_eq!(
+                            Session::read_capsules(connect.take().unwrap().recv)
+                                .await
+                                .ok(),
+                            Some((42, "bye".into()))
+                        );
+                        peer.close(0u32.into(), b"ack");
+                    }
+                    2 => {
+                        let runtime = Arc::new(CapturedRuntime::default());
+                        session.close_on(42, b"cancel", Some(runtime.clone()));
+                        let task = runtime.take();
+                        drop(session);
+                        drop(task);
+                    }
+                    _ => unreachable!(),
+                }
+                tokio::time::timeout(Duration::from_secs(5), native.closed())
+                    .await
+                    .unwrap();
+                reader_released(reader).await;
+                drop((native, settings, connect, peer));
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(endpoints[0].wait_idle(), endpoints[1].wait_idle());
+                })
+                .await
+                .expect("endpoint retained a closed session");
+                assert_eq!(endpoints.each_ref().map(|e| e.open_connections()), baseline);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_close_preserves_a_native_failure_before_the_capsule_reader_runs() {
+        let (client, peer, _endpoints) = pair().await;
+        let mut session = Session::raw(client);
+        // Model an HTTP/3 session whose capsule task has not recorded the failure yet.
+        session.session_id = Some(SESSION);
+        session.error = Arc::new(CloseReason::http3());
+        peer.close(0u32.into(), b"failure");
+        session.conn.closed().await;
+        session.close(7, b"local");
+        assert!(matches!(
+            session.closed().await,
+            SessionError::ConnectionError(quinn::ConnectionError::ApplicationClosed(close))
+                if close.error_code.into_inner() == 0 && close.reason == b"failure"[..]
+        ));
+    }
+
+    #[tokio::test]
+    async fn peer_stream_codes() {
+        use web_transport_trait::poll::{RecvStream as _, SendStream as _};
+
+        let (session, _connect, peer, _endpoints) = http3_pair().await;
+        stream_codes::check(&session, &peer).await;
+        for &(wire, expected) in stream_codes::stream_code_cases::HTTP3 {
+            let code = wire.try_into().unwrap();
+            let (mut send, mut recv) = session.open_bi().await.unwrap();
+            let (mut tx, mut rx) = peer.accept_bi().await.unwrap();
+            rx.stop(code).unwrap();
+            tx.reset(code).unwrap();
+            let stop = poll_fn(|cx| send.poll_closed(cx)).await.unwrap_err();
+            let reset = poll_fn(|cx| recv.poll_closed(cx)).await.unwrap_err();
+            if let Some(app) = expected {
+                assert!(matches!(stop, crate::WriteError::Stopped(c) if c == app));
+                assert!(matches!(reset, crate::ReadError::Reset(c) if c == app));
+            } else {
+                assert!(matches!(stop, crate::WriteError::InvalidStopped(c) if c == code));
+                assert!(matches!(reset, crate::ReadError::InvalidReset(c) if c == code));
+            }
+        }
+        let (client, peer, _endpoints) = pair().await;
+        stream_codes::check_raw(&Session::raw(client), &peer).await;
+    }
+
+    #[tokio::test]
+    async fn receive_drop_uses_the_session_code_space() {
+        for raw in [false, true] {
+            let (client, peer, _endpoints) = pair().await;
+            let mut send = client.open_uni().await.unwrap();
+            send.write_all(b"data").await.unwrap();
+            let recv = peer.accept_uni().await.unwrap();
+            let recv = RecvStream::new(recv, Arc::new(CloseReason::http3()), raw);
+            drop(recv);
+            assert_eq!(
+                send.stopped().await.unwrap(),
+                Some(crate::error::encode_stream_code(0, raw))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn clean_connect_fin_is_a_default_close() {
+        let (client, peer, _endpoints) = pair().await;
+        let (mut send, recv) = client.open_bi().await.unwrap();
+        send.write_all(b"connect").await.unwrap();
+        let (mut peer_send, _peer_recv) = peer.accept_bi().await.unwrap();
+        peer_send.finish().unwrap();
+        let error = Arc::new(CloseReason::http3());
+        Session::run_recv(client, recv, error.clone()).await;
+        assert!(matches!(
+            error.get(),
+            Some(SessionError::WebTransportError(WebTransportError::Closed(0, reason)))
+                if reason.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn truncated_connect_data_is_a_capsule_error() {
+        let (client, peer, _endpoints) = pair().await;
+        let (mut send, recv) = client.open_bi().await.unwrap();
+        send.write_all(b"connect").await.unwrap();
+        let (mut peer_send, _peer_recv) = peer.accept_bi().await.unwrap();
+        // DATA frame type, missing the frame length.
+        peer_send.write_all(&[0]).await.unwrap();
+        peer_send.finish().unwrap();
+        let error = Arc::new(CloseReason::http3());
+        Session::run_recv(client, recv, error.clone()).await;
+        assert!(matches!(
+            error.get(),
+            Some(SessionError::WebTransportError(
+                WebTransportError::CapsuleError(_)
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_connect_stream_preserves_the_connection_failure() {
+        let (client, peer, _endpoints) = pair().await;
+        let (mut send, recv) = client.open_bi().await.unwrap();
+        send.write_all(b"connect").await.unwrap();
+        let _connect = peer.accept_bi().await.unwrap();
+        peer.close(0u32.into(), b"failure");
+        client.closed().await;
+        let error = Arc::new(CloseReason::http3());
+        Session::run_recv(client, recv, error.clone()).await;
+        assert!(matches!(
+            error.get(),
+            Some(SessionError::ConnectionError(quinn::ConnectionError::ApplicationClosed(close)))
+                if close.error_code.into_inner() == 0 && close.reason == b"failure"[..]
+        ));
+    }
+
+    fn assert_reset(err: SessionError) {
+        assert!(
+            matches!(
+                &err,
+                SessionError::WebTransportError(WebTransportError::ReadError(
+                    quinn::ReadExactError::ReadError(quinn::ReadError::Reset(code))
+                )) if code.into_inner() == 7
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// A uni stream reset before its header arrived reports the reset, not a foreign session.
+    #[tokio::test]
+    async fn uni_reset_before_header() {
+        let (client, server, _endpoints) = pair().await;
+
+        // The stream type alone, so the reset also cuts off the session ID.
+        let mut send = client.open_uni().await.unwrap();
+        send.write_all(&[0x40, 0x54]).await.unwrap();
+        send.reset(7u32.into()).unwrap();
+
+        let recv = server.accept_uni().await.unwrap();
+        let err = SessionAccept::decode_uni(recv, SESSION)
+            .await
+            .err()
+            .unwrap();
+        assert_reset(err);
+    }
+
+    /// A bi stream reset before its header arrived reports the reset, not a foreign session.
+    #[tokio::test]
+    async fn bi_reset_before_header() {
+        let (client, server, _endpoints) = pair().await;
+
+        let (mut send, _recv) = client.open_bi().await.unwrap();
+        send.reset(7u32.into()).unwrap();
+
+        let (send, recv) = server.accept_bi().await.unwrap();
+        let err = SessionAccept::decode_bi(send, recv, SESSION)
+            .await
+            .err()
+            .unwrap();
+        assert_reset(err);
+    }
+
+    /// A stream that names another session is still reported as `UnknownSession`.
+    #[tokio::test]
+    async fn uni_other_session() {
+        let (client, server, _endpoints) = pair().await;
+
+        let mut send = client.open_uni().await.unwrap();
+        send.write_all(&[0x40, 0x54, 0x04]).await.unwrap();
+        send.finish().unwrap();
+
+        let recv = server.accept_uni().await.unwrap();
+        let err = SessionAccept::decode_uni(recv, SESSION)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err,
+                SessionError::WebTransportError(WebTransportError::UnknownSession)
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// A peer without datagram support reports a max datagram size of 0 instead of panicking.
+    #[tokio::test]
+    async fn no_datagram_support() {
+        let mut transport = quinn::TransportConfig::default();
+        transport.datagram_receive_buffer_size(None);
+        let (_client, server, _endpoints) = pair_with(transport).await;
+
+        assert_eq!(Session::raw(server).max_datagram_size(), 0);
+    }
+
+    /// How far [`OffsetRuntime`]'s clock runs ahead of the real one, well past any close timeout.
+    const OFFSET: Duration = Duration::from_secs(60 * 60);
+
+    /// Quinn's tokio runtime with a clock that runs [`OFFSET`] ahead of `Instant::now`, as
+    /// tokio's paused time or a simulator can. It records every deadline it is asked to time.
+    #[derive(Debug, Default)]
+    struct OffsetRuntime {
+        deadlines: Mutex<Vec<std::time::Instant>>,
+    }
+
+    impl quinn::Runtime for OffsetRuntime {
+        fn new_timer(&self, deadline: std::time::Instant) -> Pin<Box<dyn quinn::AsyncTimer>> {
+            self.deadlines.lock().unwrap().push(deadline);
+
+            // Move the deadline onto the real clock; one already in this clock's past fires at once.
+            let remaining = deadline.saturating_duration_since(self.now());
+            quinn::TokioRuntime.new_timer(quinn::TokioRuntime.now() + remaining)
+        }
+
+        fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+            quinn::TokioRuntime.spawn(future)
+        }
+
+        fn wrap_udp_socket(
+            &self,
+            socket: std::net::UdpSocket,
+        ) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+            quinn::TokioRuntime.wrap_udp_socket(socket)
+        }
+
+        fn now(&self) -> std::time::Instant {
+            quinn::TokioRuntime.now() + OFFSET
+        }
+    }
+
+    /// The graceful close bounds its wait for the peer with a timer on the runtime it runs
+    /// on, so the deadline has to be ahead of that runtime's clock rather than `Instant::now`.
+    #[tokio::test]
+    async fn close_deadline_follows_the_runtime_clock() {
+        use quinn::Runtime;
+
+        let (client, _server, _endpoints) = pair().await;
+        let (send, _recv) = client.open_bi().await.unwrap();
+
+        tokio::time::pause();
+        let runtime = Arc::new(OffsetRuntime::default());
+        let before = runtime.now();
+
+        // The peer never closes, so only the timer can end the graceful close.
+        let capsule = web_transport_proto::Capsule::CloseWebTransportSession {
+            code: 0,
+            reason: "bye".into(),
+        };
+        Session::close_with_capsule(
+            Close {
+                conn: client.clone(),
+                reader: None,
+                code: crate::error::encode_stream_code(0, false),
+                reason: b"bye".to_vec(),
+                send: Some(send),
+                _control: None,
+                _accept: None,
+            },
+            capsule,
+            Duration::from_millis(100),
+            runtime.clone(),
+        )
+        .await;
+
+        let deadlines = runtime.deadlines.lock().unwrap().clone();
+        assert_eq!(deadlines.len(), 1, "close did not time out on the runtime");
+        assert!(
+            deadlines[0] > before,
+            "the close deadline is {:?} behind the runtime's clock",
+            before - deadlines[0]
+        );
+        assert!(client.close_reason().is_some(), "the timeout did not close");
+    }
+
+    /// Sessions and requests do not store the runtime, so they stay unwind safe.
+    #[test]
+    fn unwind_safe() {
+        fn assert<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        assert::<Session>();
+        assert::<crate::Request>();
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/stream_codes.rs"]
+mod stream_codes;
+
+#[cfg(test)]
+#[path = "../../tests/critical_streams.rs"]
+mod critical_streams;

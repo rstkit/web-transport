@@ -1,45 +1,74 @@
+use crate::error::CloseReason;
 use std::{
+    future::Future,
     io,
     pin::Pin,
-    sync::{Arc, OnceLock},
-    task::{Context, Poll},
+    sync::Arc,
+    task::{ready, Context, Poll},
 };
 
 use bytes::Bytes;
 
-use crate::{ReadError, ReadExactError, ReadToEndError, SessionError};
+use crate::{
+    error::{decode_stream_code, encode_stream_code},
+    ReadError, ReadExactError, ReadToEndError, ResetError,
+};
 
-/// A stream that can be used to recieve bytes. See [`quinn::RecvStream`].
+/// A stream that can receive bytes, stopping with application code 0 on drop. See [`quinn::RecvStream`].
 #[derive(Debug)]
 pub struct RecvStream {
     inner: quinn::RecvStream,
-    error: Arc<OnceLock<SessionError>>,
+    // The first received_reset() can free the underlying stream state.
+    reset: Option<quinn::VarInt>,
+    error: Arc<CloseReason>,
+    // Raw QUIC carries stream codes as is; HTTP/3 maps them into its own code space.
+    raw: bool,
+}
+
+impl Drop for RecvStream {
+    fn drop(&mut self) {
+        // Use the session's code space rather than Quinn's implicit raw QUIC code 0.
+        // FIN, reset, or an earlier stop can already have made the stream terminal.
+        let _ = self.stop(0);
+    }
 }
 
 impl RecvStream {
-    pub(crate) fn new(stream: quinn::RecvStream, error: Arc<OnceLock<SessionError>>) -> Self {
+    pub(crate) fn new(stream: quinn::RecvStream, error: Arc<CloseReason>, raw: bool) -> Self {
         Self {
             inner: stream,
+            reset: None,
             error,
+            raw,
         }
     }
 
-    /// Replace connection-level errors with the stored session error if available.
-    fn map_error(&self, e: impl Into<ReadError>) -> ReadError {
-        let e = e.into();
+    /// Decode the peer's reset code, and replace connection-level errors with the stored
+    /// session error if available.
+    fn map_error(&self, e: quinn::ReadError) -> ReadError {
+        let e = match e {
+            quinn::ReadError::Reset(code) => match decode_stream_code(code, self.raw) {
+                Some(code) => ReadError::Reset(code),
+                None => ReadError::InvalidReset(code),
+            },
+            e => e.into(),
+        };
         if let Some(err) = self.error.get() {
             if matches!(&e, ReadError::SessionError(_) | ReadError::InvalidReset(_)) {
                 return ReadError::SessionError(err.clone());
             }
         }
-        e
+        match e {
+            ReadError::SessionError(err) => ReadError::SessionError(self.error.map(err)),
+            err => err,
+        }
     }
 
     /// Tell the other end to stop sending data with the given error code. See [`quinn::RecvStream::stop`].
     /// This is a u32 with WebTransport since it shares the error space with HTTP/3.
+    /// A raw QUIC session sends the code as is.
     pub fn stop(&mut self, code: u32) -> Result<(), quinn::ClosedStream> {
-        let code = web_transport_proto::error_to_http3(code);
-        let code = quinn::VarInt::try_from(code).unwrap();
+        let code = encode_stream_code(code, self.raw);
         self.inner.stop(code)
     }
 
@@ -89,18 +118,22 @@ impl RecvStream {
             })
     }
 
-    /// Block until the stream has been reset and return the error code. See [`quinn::RecvStream::received_reset`].
+    /// Return the peer's reset code, or `None` after a clean finish or local [`Self::stop`].
     ///
-    /// Unlike Quinn, this returns a SessionError, not a ResetError, because 0-RTT is not supported.
-    pub async fn received_reset(&mut self) -> Result<Option<u32>, SessionError> {
-        match self.inner.received_reset().await {
-            Ok(None) => Ok(None),
-            Ok(Some(code)) => Ok(web_transport_proto::error_from_http3(code.into_inner())),
-            Err(quinn::ResetError::ConnectionLost(conn_err)) => {
-                Err(self.error.get().cloned().unwrap_or_else(|| conn_err.into()))
-            }
-            Err(quinn::ResetError::ZeroRttRejected) => unreachable!("0-RTT not supported"),
+    /// An undecodable code returns [`ResetError::InvalidCode`].
+    pub async fn received_reset(&mut self) -> Result<Option<u32>, ResetError> {
+        if self.reset.is_none() {
+            self.reset = match self.inner.received_reset().await {
+                Ok(code) => code,
+                Err(quinn::ResetError::ConnectionLost(conn_err)) => {
+                    return Err(self.error.map(conn_err).into())
+                }
+                Err(quinn::ResetError::ZeroRttRejected) => unreachable!("0-RTT not supported"),
+            };
         }
+        self.reset
+            .map(|code| decode_stream_code(code, self.raw).ok_or(ResetError::InvalidCode(code)))
+            .transpose()
     }
 
     /// Return the underlying QUIC stream ID.
@@ -145,7 +178,41 @@ impl web_transport_trait::RecvStream for RecvStream {
     }
 
     async fn closed(&mut self) -> Result<(), Self::Error> {
-        self.received_reset().await?;
-        Ok(())
+        match self.received_reset().await? {
+            Some(code) => Err(ReadError::Reset(code)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl web_transport_trait::poll::RecvStream for RecvStream {
+    type Error = ReadError;
+
+    fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        dst: &mut [u8],
+    ) -> Poll<Result<Option<usize>, Self::Error>> {
+        if dst.is_empty() {
+            // Asking for no bytes is not end of stream.
+            return Poll::Ready(Ok(Some(0)));
+        }
+
+        let size = ready!(quinn::RecvStream::poll_read(&mut self.inner, cx, dst))
+            .map_err(|e| self.map_error(e))?;
+
+        // Quinn reports a finished stream as zero bytes into a non-empty buffer.
+        Poll::Ready(Ok((size != 0).then_some(size)))
+    }
+
+    fn stop(&mut self, code: u32) {
+        Self::stop(self, code).ok();
+    }
+
+    fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // Nothing to retain: Quinn parks this waker in the connection's
+        // `blocked_readers` map keyed by stream ID, not inside the future, so the
+        // registration outlives the future we build here and drop again.
+        std::pin::pin!(web_transport_trait::RecvStream::closed(self)).poll(cx)
     }
 }

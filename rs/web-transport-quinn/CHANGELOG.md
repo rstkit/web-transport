@@ -7,29 +7,171 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.8.1](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.8.0...web-transport-quinn-v0.8.1) - 2025-09-04
+## [0.15.1](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.15.0...web-transport-quinn-v0.15.1) - 2026-12-27
 
 ### Other
 
-- Correct features to avoid ring if desired. ([#98](https://github.com/moq-dev/web-transport/pull/98))
+- *(changelog)* remove duplicate version entries ([#724](https://github.com/moq-dev/web-transport/pull/724))
 
-## [0.8.0](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.7.3...web-transport-quinn-v0.8.0) - 2025-09-03
+## [0.15.0](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.14.0...web-transport-quinn-v0.15.0) - 2026-12-25
+
+### Added
+
+- bound server handshakes with a configurable deadline ([#715](https://github.com/moq-dev/web-transport/pull/715))
+- bound the default connection receive window at 10 MB ([#714](https://github.com/moq-dev/web-transport/pull/714))
+
+### Fixed
+
+- tidy HTTP/3 session resource handling and release @moq/web-transport 0.2.1 ([#710](https://github.com/moq-dev/web-transport/pull/710))
+- ship license files in published crates ([#690](https://github.com/moq-dev/web-transport/pull/690))
+- *(streams)* [**breaking**] distinguish peer stops and resets from clean finishes ([#645](https://github.com/moq-dev/web-transport/pull/645))
+- *(nix)* make just ci pass on macOS hosts ([#619](https://github.com/moq-dev/web-transport/pull/619))
+- *(quinn)* [**breaking**] build against rind 0.5 and rind-rustls 0.23.5 ([#611](https://github.com/moq-dev/web-transport/pull/611))
 
 ### Other
 
-- Use the default CryptoProvider from rustls if set ([#90](https://github.com/moq-dev/web-transport/pull/90))
-- Rename the repo. ([#94](https://github.com/moq-dev/web-transport/pull/94))
-- Add web-transport-trait and web-transport-ws ([#89](https://github.com/moq-dev/web-transport/pull/89))
-- Fix clippy warnings ([#91](https://github.com/moq-dev/web-transport/pull/91))
-- Allow using system roots in the example. ([#88](https://github.com/moq-dev/web-transport/pull/88))
-- Add support for session closed capsule ([#86](https://github.com/moq-dev/web-transport/pull/86))
-# Changelog
-All notable changes to this project will be documented in this file.
+- *(release)* stop publishing qmux and fix the changelogs ([#720](https://github.com/moq-dev/web-transport/pull/720))
+- Document exported APIs and enforce coverage in Rust, TypeScript and Python ([#668](https://github.com/moq-dev/web-transport/pull/668))
+- share WebTransport trait conformance across native backends ([#663](https://github.com/moq-dev/web-transport/pull/663))
+- [**breaking**] move all stream acceptors to kio 0.7 ([#664](https://github.com/moq-dev/web-transport/pull/664))
+- [**breaking**] trim public APIs and bound whole-stream reads ([#662](https://github.com/moq-dev/web-transport/pull/662))
+- Print each error once along source chains ([#659](https://github.com/moq-dev/web-transport/pull/659))
+- Negotiate the draft 15/16 WebTransport handshake ([#653](https://github.com/moq-dev/web-transport/pull/653))
+- Decide the browser demo's fate ([#644](https://github.com/moq-dev/web-transport/pull/644))
+- audit test coverage ([#582](https://github.com/moq-dev/web-transport/pull/582))
+- audit the docs ([#581](https://github.com/moq-dev/web-transport/pull/581))
+- audit the code ([#579](https://github.com/moq-dev/web-transport/pull/579))
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+### Changed
 
-## [Unreleased]
+- Servers now close a connection whose handshake takes more than 30 seconds of time
+  spent in `Server::accept`. Change this with
+  `with_handshake_timeout`, where `None` means no limit. `accept` now panics when it
+  detects no async runtime.
+
+- Each connection now buffers at most 10 MB of unread stream data by default. Eight
+  full unread streams stall every other stream in the session until the application
+  reads or stops one. To change it, edit `default_transport_config()` and pass it to
+  `with_transport_config`. A config you already pass keeps its own window.
+
+- Move stream acceptance to kio 0.7. No caller changes are required.
+
+- [**breaking**] Replace `req.remote_address()` with `req.conn().remote_address()`.
+  Deref `Request` to access `ConnectRequest` instead of calling `connect()`.
+  Use session accept methods instead of `SessionAccept`, import `kio` directly,
+  and use the client builder instead of naming `NoCertificateVerification`.
+  Drop matches for `UnexpectedEnd` and `ReadError` on client, server, settings and
+  connect errors, and for `WriteError` on all but connect errors.
+  Call inherent `stats()` for concrete stats. Pass a byte limit to
+  `generic::RecvStream::read_all` and handle `generic::ReadAllError`.
+
+- Contextual errors now display only their own message. Follow `Error::source()`
+  to include the cause once in a full report.
+- [**breaking**] `SendStream::stopped()` now returns `StoppedError` on failure and
+  `RecvStream::received_reset()` returns `ResetError`. Match `SessionError(err)` for
+  session failures and `InvalidCode(raw)` for invalid peer codes. The receive
+  stream trait's `closed()` now reports peer resets as read errors.
+
+## [0.14.0](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.13.6...web-transport-quinn-v0.14.0) - 2026-11-23
+
+### Added
+
+- *(quinn,noq)* verify system roots with the OS platform verifier ([#512](https://github.com/moq-dev/web-transport/pull/512))
+- [**breaking**] preserve CONNECT response and rejection headers ([#499](https://github.com/moq-dev/web-transport/pull/499))
+- *(quinn)* [**breaking**] use rind through a provider-neutral QUIC adapter ([#488](https://github.com/moq-dev/web-transport/pull/488))
+- *(quinn)* [**breaking**] accept caller-provided transport configuration ([#489](https://github.com/moq-dev/web-transport/pull/489))
+
+### Fixed
+
+- *(quinn)* deflake the crypto key-update test ([#514](https://github.com/moq-dev/web-transport/pull/514))
+- *(node)* [**breaking**] reject session failures and unblock reader cancellation ([#486](https://github.com/moq-dev/web-transport/pull/486))
+- *(quinn)* [**breaking**] close the connection when the final Session drops ([#480](https://github.com/moq-dev/web-transport/pull/480))
+- *(native)* [**breaking**] bind default client sockets by address family ([#490](https://github.com/moq-dev/web-transport/pull/490))
+
+### Other
+
+- audit dependencies ([#569](https://github.com/moq-dev/web-transport/pull/569))
+- *(deps)* [**breaking**] bump tokio-quiche to 0.23 and rind to 0.3.2 ([#558](https://github.com/moq-dev/web-transport/pull/558))
+- point rind links at kixel-ai ([#529](https://github.com/moq-dev/web-transport/pull/529))
+- Fix stale comments and broken doc links ([#526](https://github.com/moq-dev/web-transport/pull/526))
+- *(ffi)* share web-transport-quinn's Android verifier initializer ([#522](https://github.com/moq-dev/web-transport/pull/522))
+- Document package and backend selection ([#501](https://github.com/moq-dev/web-transport/pull/501))
+
+## [0.13.6](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.13.5...web-transport-quinn-v0.13.6) - 2026-11-03
+
+### Fixed
+
+- *(proto)* redact credentials from ConnectRequest's Debug output ([#475](https://github.com/moq-dev/web-transport/pull/475))
+- *(web-transport)* report stream errors as WebTransportError in the Node polyfill ([#470](https://github.com/moq-dev/web-transport/pull/470))
+
+## [0.13.5](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.13.4...web-transport-quinn-v0.13.5) - 2026-10-24
+
+### Other
+
+- Spawn web-transport-quinn's tasks on the detected quinn runtime ([#441](https://github.com/moq-dev/web-transport/pull/441))
+
+## [0.13.4](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.13.3...web-transport-quinn-v0.13.4) - 2026-10-22
+
+### Other
+
+- Run WASM browser regressions in Chromium CI ([#454](https://github.com/moq-dev/web-transport/pull/454))
+
+## [0.13.3](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.13.2...web-transport-quinn-v0.13.3) - 2026-10-20
+
+### Other
+
+- *(deps)* update kio requirement from 0.5.4 to 0.6.2 in the cargo group across 1 directory ([#415](https://github.com/moq-dev/web-transport/pull/415))
+
+## [0.13.2](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.13.1...web-transport-quinn-v0.13.2) - 2026-10-06
+
+### Fixed
+
+- report 0 max datagram size without datagram support in quinn, noq, and iroh ([#416](https://github.com/moq-dev/web-transport/pull/416))
+
+## [0.13.1](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.13.0...web-transport-quinn-v0.13.1) - 2026-10-02
+
+### Fixed
+
+- *(quinn)* preserve raw QUIC application close codes ([#409](https://github.com/moq-dev/web-transport/pull/409))
+- send raw QUIC stream codes as is in iroh and quinn ([#408](https://github.com/moq-dev/web-transport/pull/408))
+- report a stream reset before its header as a reset ([#405](https://github.com/moq-dev/web-transport/pull/405))
+
+## [0.12.1](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.12.0...web-transport-quinn-v0.12.1) - 2026-08-20
+
+### Other
+
+- *(wasm)* implement the poll traits natively ([#369](https://github.com/moq-dev/web-transport/pull/369))
+
+## [0.12.0](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.11.12...web-transport-quinn-v0.12.0) - 2026-08-06
+
+### Fixed
+
+- [**breaking**] release accept and ez waker registrations when a caller gives up ([#353](https://github.com/moq-dev/web-transport/pull/353))
+
+### Other
+
+- collapse the four AcceptWaiters copies onto kio::Fan ([#359](https://github.com/moq-dev/web-transport/pull/359))
+- finish the ez waiter conversion, and build the poll bridge on kio::Park ([#358](https://github.com/moq-dev/web-transport/pull/358))
+- [**breaking**] drop the synthesized CONNECT request and response from raw QUIC sessions ([#326](https://github.com/moq-dev/web-transport/pull/326))
+- Add the sans-I/O poll surface, and implement it for quinn and quiche ([#350](https://github.com/moq-dev/web-transport/pull/350))
+
+## [0.11.12](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.11.11...web-transport-quinn-v0.11.12) - 2026-07-22
+
+### Other
+
+- Expose qlog configuration, and fix the quinn server's transport config ([#334](https://github.com/moq-dev/web-transport/pull/334))
+
+## [0.11.11](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.11.10...web-transport-quinn-v0.11.11) - 2026-07-16
+
+### Fixed
+
+- *(qmux)* make write_buf cancel safe so a dropped write can't lose bytes ([#323](https://github.com/moq-dev/web-transport/pull/323))
+
+## [0.11.10](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.11.9...web-transport-quinn-v0.11.10) - 2026-07-15
+
+### Added
+
+- *(quinn)* wrap send_datagram_wait and datagram_send_buffer_space ([#275](https://github.com/moq-dev/web-transport/pull/275))
 
 ## [0.11.9](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.11.8...web-transport-quinn-v0.11.9) - 2026-04-07
 
@@ -67,23 +209,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - release ([#167](https://github.com/moq-dev/web-transport/pull/167))
 - release ([#166](https://github.com/moq-dev/web-transport/pull/166))
 
-## [0.11.5](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.11.4...web-transport-quinn-v0.11.5) - 2026-02-20
-
-### Other
-
-- release ([#166](https://github.com/moq-dev/web-transport/pull/166))
-
 ## [0.11.4](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.11.3...web-transport-quinn-v0.11.4) - 2026-02-13
 
 ### Other
 
 - release ([#162](https://github.com/moq-dev/web-transport/pull/162))
-- Add Stats to the trait ([#165](https://github.com/moq-dev/web-transport/pull/165))
-
-## [0.11.4](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.11.3...web-transport-quinn-v0.11.4) - 2026-02-13
-
-### Other
-
 - Add Stats to the trait ([#165](https://github.com/moq-dev/web-transport/pull/165))
 
 ## [0.11.3](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.11.2...web-transport-quinn-v0.11.3) - 2026-02-11
@@ -137,6 +267,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add impl Clone for Client ([#104](https://github.com/moq-dev/web-transport/pull/104))
 - Check all feature combinations ([#102](https://github.com/moq-dev/web-transport/pull/102))
 - Add quic_id method to SendStream / RecvStream ([#93](https://github.com/moq-dev/web-transport/pull/93))
+
+## [0.8.1](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.8.0...web-transport-quinn-v0.8.1) - 2025-09-04
+
+### Other
+
+- Correct features to avoid ring if desired. ([#98](https://github.com/moq-dev/web-transport/pull/98))
+
+## [0.8.0](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.7.3...web-transport-quinn-v0.8.0) - 2025-09-03
+
+### Other
+
+- Use the default CryptoProvider from rustls if set ([#90](https://github.com/moq-dev/web-transport/pull/90))
+- Rename the repo. ([#94](https://github.com/moq-dev/web-transport/pull/94))
+- Add web-transport-trait and web-transport-ws ([#89](https://github.com/moq-dev/web-transport/pull/89))
+- Fix clippy warnings ([#91](https://github.com/moq-dev/web-transport/pull/91))
+- Allow using system roots in the example. ([#88](https://github.com/moq-dev/web-transport/pull/88))
+- Add support for session closed capsule ([#86](https://github.com/moq-dev/web-transport/pull/86))
 
 ## [0.7.3](https://github.com/moq-dev/web-transport/compare/web-transport-quinn-v0.7.2...web-transport-quinn-v0.7.3) - 2025-07-20
 

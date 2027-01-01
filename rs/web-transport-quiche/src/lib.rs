@@ -23,15 +23,19 @@
 //! If you want to support HTTP/3 on the same host/port, you should use another crate (ex. `h3-webtransport`).
 //! If you want to support multiple WebTransport sessions over the same QUIC connection... you should just dial a new QUIC connection instead.
 
+#![warn(missing_docs)]
+
 pub mod ez;
 pub mod h3;
 
 mod client;
 mod connection;
 mod error;
+mod handshakes;
 mod recv;
 mod send;
 mod server;
+mod waiters;
 
 pub use client::*;
 pub use connection::*;
@@ -40,10 +44,16 @@ pub use recv::*;
 pub use send::*;
 pub use server::*;
 
-pub use ez::{CertResolver, CertificateDer, CertifiedKey, PrivateKeyDer, Settings};
+pub use ez::{
+    CertResolver, CertificateDer, CertifiedKey, ClientAuth, PrivateKeyDer, QlogCompression,
+    Settings,
+};
 
 pub use http;
 pub use web_transport_proto as proto;
+
+/// Supplies the waiter used by [`ez::Connection::poll_accept_uni`].
+pub use kio;
 
 /// The ALPN used for WebTransport over HTTP/3.
 pub const ALPN: &str = "h3";

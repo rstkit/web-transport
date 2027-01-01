@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/web-transport"
 license = "MIT OR Apache-2.0"
 
-version = "0.4.0"
+version = "0.10.0"
 edition = "2021"
 
 keywords = ["quic", "http3", "webtransport"]
@@ -14,14 +14,27 @@ categories = ["network-programming", "web-programming"]
 [package.metadata.docs.rs]
 all-features = true
 
+[features]
+# Honor `Settings::keylog_file` and `SSLKEYLOGFILE`. tokio-quiche gates the keylog
+# behind its own feature, so without this it warns and logs nothing. Off by default:
+# a keylog decrypts every connection the process makes.
+keylog = ["tokio-quiche/capture_keylogs"]
+
 [dependencies]
-boring = "4"
+anyhow = { workspace = true }
+boring = "5"
 bytes = "1"
 flume = "0.12"
 futures = "0.3"
 http = "1"
-rustls-pki-types = "1"
+kio = { workspace = true }
+# A version floor for the copy tokio-quiche re-exports. quiche 0.30.1 also reports
+# a peer's STOP_SENDING code before collecting the stream, which `SendStream`
+# surfaces as `StreamError::Stop`.
+quiche = { version = "0.30.1", default-features = false }
+rustls-pki-types = { version = "1", features = ["std"] }
 
+socket2 = "0.6"
 thiserror = "2"
 
 tokio = { version = "1", default-features = false, features = [
@@ -31,16 +44,18 @@ tokio = { version = "1", default-features = false, features = [
     "time",
 ] }
 
-tokio-quiche = "0.19"
+tokio-quiche = "0.23"
 tracing = "0.1"
+url = "2"
 web-transport-proto = { workspace = true }
 web-transport-trait = { workspace = true }
 
 [dev-dependencies]
-anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-rcgen = "0.13"
-rustls-pemfile = "2"
-tokio = { version = "1", features = ["full"] }
+rcgen = "0.14"
+sha2 = "0.11"
+tokio = { version = "1", features = ["full", "test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-url = "2"
+
+[lints]
+workspace = true

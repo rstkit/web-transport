@@ -1,6 +1,4 @@
 //! WebTransport server wrapped for UniFFI.
-//!
-//! Mirrors `rs/web-transport-python/src/server.rs`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -9,38 +7,47 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use crate::client::{build_server_tls, CongestionControl};
-use crate::error::{map_server_error, WebTransportError};
-use crate::ffi::RUNTIME;
+use crate::error::{map_server_error, report, HttpHeader, WebTransportError};
+use crate::ffi::{spawn_abortable, RUNTIME};
 use crate::session::{RemoteAddress, Session};
 
-/// Server configuration record.
-///
-/// `certificate_chain` is a list of DER-encoded certs (leaf first), and
-/// `private_key` is the DER-encoded private key. `bind` accepts any address
-/// quinn understands, e.g. `"[::]:4433"` or `"0.0.0.0:4433"`.
+/// TLS credentials, listening address, and transport options for a server.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ServerConfig {
+    /// DER certificates, starting with the server certificate.
     pub certificate_chain: Vec<Vec<u8>>,
+    /// DER private key for the server certificate.
     pub private_key: Vec<u8>,
+    /// Local IP address and UDP port. Port zero requests an available port.
     #[uniffi(default = "[::]:4433")]
     pub bind: String,
-    pub congestion_control: CongestionControl,
+    /// Congestion controller for new connections.
+    #[uniffi(default = None)]
+    pub congestion_control: Option<CongestionControl>,
+    /// Idle timeout in seconds, or None to impose no local timeout.
     #[uniffi(default = Some(30.0))]
     pub max_idle_timeout_secs: Option<f64>,
+    /// Interval between keep-alive probes in seconds, or None to disable them.
     #[uniffi(default = None)]
     pub keep_alive_interval_secs: Option<f64>,
+    /// Seconds a client may take to complete its handshake before it is dropped, or None for no
+    /// limit. Only time spent waiting in `accept` counts.
+    #[uniffi(default = Some(30.0))]
+    pub handshake_timeout_secs: Option<f64>,
 }
 
+/// A listening endpoint for incoming WebTransport requests.
 #[derive(uniffi::Object)]
 pub struct Server {
     inner: Arc<Mutex<web_transport_quinn::Server>>,
     endpoint: quinn::Endpoint,
     local_addr: RemoteAddress,
-    transport_config: Arc<quinn::TransportConfig>,
+    pub(crate) transport_config: Arc<quinn::TransportConfig>,
 }
 
 #[uniffi::export]
 impl Server {
+    /// Bind the configured UDP address and start listening.
     #[uniffi::constructor]
     pub fn new(config: ServerConfig) -> Result<Arc<Self>, WebTransportError> {
         let addr: SocketAddr = config
@@ -50,7 +57,7 @@ impl Server {
 
         let tls = build_server_tls(config.certificate_chain.clone(), config.private_key.clone())?;
 
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = web_transport_quinn::default_transport_config();
         transport.max_idle_timeout(
             config
                 .max_idle_timeout_secs
@@ -68,7 +75,18 @@ impl Server {
                 .transpose()
                 .map_err(|_| WebTransportError::invalid("invalid keep_alive_interval_secs"))?,
         );
-        match config.congestion_control {
+        let handshake_timeout = config
+            .handshake_timeout_secs
+            .map(Duration::try_from_secs_f64)
+            .transpose()
+            .map_err(|_| WebTransportError::invalid("invalid handshake_timeout_secs"))?;
+        // Zero would drop every client, not disable the limit as it does elsewhere.
+        if handshake_timeout.is_some_and(|timeout| timeout.is_zero()) {
+            return Err(WebTransportError::invalid(
+                "handshake_timeout_secs must be positive, or None for no limit",
+            ));
+        }
+        match config.congestion_control.unwrap_or_default() {
             CongestionControl::Default => {}
             CongestionControl::Throughput => {
                 transport.congestion_controller_factory(Arc::new(
@@ -83,20 +101,31 @@ impl Server {
         }
         let transport_config = Arc::new(transport);
 
-        let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
-            .map_err(|e| WebTransportError::invalid(format!("QUIC config: {e}")))?;
-        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic));
+        let quic = web_transport_quinn::crypto::QuicServerConfig::try_from(tls)
+            .map_err(|e| WebTransportError::invalid(format!("QUIC config: {}", report(e))))?;
+        let mut server_config = web_transport_quinn::crypto::server_config(Arc::new(quic))
+            .map_err(|e| WebTransportError::invalid(report(e)))?;
         server_config.transport_config(transport_config.clone());
 
         let _guard = RUNTIME.enter();
-        let endpoint = quinn::Endpoint::server(server_config, addr)
+        let endpoint_config = web_transport_quinn::crypto::endpoint_config()
+            .map_err(|e| WebTransportError::invalid(report(e)))?;
+        let socket = std::net::UdpSocket::bind(addr)
             .map_err(|e| WebTransportError::Io(format!("failed to bind: {e}")))?;
+        let endpoint = quinn::Endpoint::new(
+            endpoint_config,
+            Some(server_config),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|e| WebTransportError::Io(format!("failed to bind: {e}")))?;
 
         let local_addr = endpoint
             .local_addr()
             .map_err(|e| WebTransportError::Io(format!("local_addr: {e}")))?;
 
-        let server = web_transport_quinn::Server::new(endpoint.clone());
+        let server = web_transport_quinn::Server::new(endpoint.clone())
+            .with_handshake_timeout(handshake_timeout);
 
         Ok(Arc::new(Self {
             inner: Arc::new(Mutex::new(server)),
@@ -114,11 +143,11 @@ impl Server {
     /// Returns `None` once the endpoint is closed.
     pub async fn accept(&self) -> Option<Arc<SessionRequest>> {
         let inner = self.inner.clone();
-        let handle = RUNTIME.spawn(async move {
-            let mut guard = inner.lock().await;
-            guard.accept().await
-        });
-        let req = handle.await.ok().flatten()?;
+        // Abort when cancelled: a detached accept would take the next request and drop it.
+        let req = spawn_abortable(async move { Ok(inner.lock().await.accept().await) })
+            .await
+            .ok()
+            .flatten()?;
         Some(SessionRequest::new(req))
     }
 
@@ -141,7 +170,7 @@ impl Server {
         let _ = handle.await;
     }
 
-    /// The local `(host, port)` the server is bound to.
+    /// Local IP address and UDP port the server is bound to.
     pub fn local_addr(&self) -> RemoteAddress {
         self.local_addr.clone()
     }
@@ -153,9 +182,10 @@ impl Server {
         private_key: Vec<u8>,
     ) -> Result<(), WebTransportError> {
         let tls = build_server_tls(certificate_chain, private_key)?;
-        let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
-            .map_err(|e| WebTransportError::invalid(format!("QUIC config: {e}")))?;
-        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic));
+        let quic = web_transport_quinn::crypto::QuicServerConfig::try_from(tls)
+            .map_err(|e| WebTransportError::invalid(format!("QUIC config: {}", report(e))))?;
+        let mut server_config = web_transport_quinn::crypto::server_config(Arc::new(quic))
+            .map_err(|e| WebTransportError::invalid(report(e)))?;
         server_config.transport_config(self.transport_config.clone());
         self.endpoint.set_server_config(Some(server_config));
         Ok(())
@@ -169,6 +199,7 @@ impl Drop for Server {
     }
 }
 
+/// An incoming CONNECT request that can be accepted or rejected once.
 #[derive(uniffi::Object)]
 pub struct SessionRequest {
     inner: tokio::sync::Mutex<Option<web_transport_quinn::Request>>,
@@ -177,7 +208,7 @@ pub struct SessionRequest {
 }
 
 impl SessionRequest {
-    pub fn new(request: web_transport_quinn::Request) -> Arc<Self> {
+    pub(crate) fn new(request: web_transport_quinn::Request) -> Arc<Self> {
         let url = request.url.to_string();
         let addr = request.conn().remote_address();
         Arc::new(Self {
@@ -198,7 +229,7 @@ impl SessionRequest {
         self.url.clone()
     }
 
-    /// The remote peer's `(host, port)`.
+    /// Client IP address and UDP port when the request arrived.
     pub fn remote_address(&self) -> RemoteAddress {
         self.remote_address.clone()
     }
@@ -218,28 +249,43 @@ impl SessionRequest {
         Ok(Session::new(session))
     }
 
-    /// Reject the session request with an HTTP status code.
-    #[uniffi::method(default(status_code = 404))]
-    pub async fn reject(&self, status_code: u16) -> Result<(), WebTransportError> {
+    /// Reject with a status, repeated ordinary headers and an optional offered protocol.
+    #[uniffi::method(default(status_code = 404, headers = [], protocol = None))]
+    pub async fn reject(
+        &self,
+        status_code: u16,
+        headers: Vec<HttpHeader>,
+        protocol: Option<String>,
+    ) -> Result<(), WebTransportError> {
+        let status = http::StatusCode::from_u16(status_code)
+            .map_err(|e| WebTransportError::invalid(format!("invalid status code: {e}")))?;
+        let mut response = web_transport_quinn::proto::ConnectResponse::new(status);
+        response.protocol = protocol;
+        for header in headers {
+            let name = http::HeaderName::from_bytes(header.name.as_bytes())
+                .map_err(|e| WebTransportError::invalid(format!("invalid header name: {e}")))?;
+            let value = http::HeaderValue::from_bytes(&header.value)
+                .map_err(|e| WebTransportError::invalid(format!("invalid header value: {e}")))?;
+            response.headers.append(name, value);
+        }
+        // Validate reserved fields and size before consuming the request.
+        response
+            .encode(&mut Vec::new())
+            .map_err(|e| WebTransportError::invalid(format!("invalid response: {}", report(e))))?;
         let request = {
             let mut guard = self.inner.lock().await;
+            if let (Some(protocol), Some(request)) = (&response.protocol, guard.as_ref()) {
+                if !request.protocols.contains(protocol) {
+                    return Err(WebTransportError::invalid(
+                        "protocol was not offered by the peer",
+                    ));
+                }
+            }
             guard.take().ok_or_else(|| {
                 WebTransportError::protocol("request already accepted or rejected")
             })?
         };
-        let status = http::StatusCode::from_u16(status_code)
-            .map_err(|e| WebTransportError::invalid(format!("invalid status code: {e}")))?;
-        let handle = RUNTIME.spawn(async move {
-            // Use respond() rather than reject(): respond() keeps the QUIC
-            // connection alive long enough to transmit the rejection HTTP
-            // response, then we close() from our side.
-            let session = request.respond(status).await.map_err(map_server_error)?;
-            session.close(0, b"");
-            Ok::<_, WebTransportError>(())
-        });
-        handle
+        spawn_abortable(async move { request.reject(response).await.map_err(map_server_error) })
             .await
-            .map_err(|e| WebTransportError::Io(format!("reject task: {e}")))??;
-        Ok(())
     }
 }

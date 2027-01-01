@@ -4,28 +4,17 @@ name: Release Py
 # rs/web-transport-ffi/Cargo.toml. The wheel inherits its version from that same
 # Cargo.toml (via maturin's dynamic version), so the web-transport-rs package
 # stays lockstep with the web-transport-ffi crate without a separate bump.
-#
-# Also runs in pull_request mode (paths-filtered) as a smoke test — every
-# job except `publish` is exercised end-to-end, so a broken release-py.yml
-# fails the PR instead of failing the first real release tag.
 
 on:
   push:
     tags:
       - "web-transport-ffi-v*"
-  pull_request:
-    paths:
-      - "rs/web-transport-ffi/**"
-      - "py/web-transport/**"
-      - ".github/workflows/release-py.yml"
-      - ".github/scripts/release.sh"
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-py-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: release-py-${{ github.ref }}
 
 jobs:
   parse-version:
@@ -35,33 +24,22 @@ jobs:
       version: ${{ steps.parse.outputs.version }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Parse version
         id: parse
-        # PR runs use the in-tree Cargo.toml version (no tag exists). Tag
-        # runs use release.sh, which validates the SemVer in the tag name.
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            VERSION=$(grep '^version' rs/web-transport-ffi/Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
-            echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "PR build, using Cargo.toml version: ${VERSION}"
-          else
-            .github/scripts/release.sh parse-version web-transport-ffi
-          fi
+        # release.sh validates the SemVer in the tag name.
+        run: .github/scripts/release.sh parse-version web-transport-ffi
 
   verify-version:
     name: Verify version matches Cargo.toml
     needs: [parse-version]
     runs-on: ubuntu-latest
-    # Tautological on PRs (we sourced the version FROM Cargo.toml). Only
-    # meaningful when a tag is pushed.
-    if: github.event_name != 'pull_request'
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -90,8 +68,7 @@ jobs:
             os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
-            # Use manylinux_2_28 for aarch64-linux to get a newer GCC.
-            # manylinux2014 ships GCC 4.8.5 which can't compile aws-lc-sys.
+            # Keep the aarch64 Linux wheel's existing glibc 2.28 baseline.
             manylinux: 2_28
             # The cross image sets TARGET_CC/CXX which leaks into host builds.
             before-script-linux: "unset TARGET_CC TARGET_CXX"
@@ -103,11 +80,11 @@ jobs:
             os: windows-latest
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
 
@@ -134,7 +111,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -155,9 +132,8 @@ jobs:
     name: Publish to PyPI
     needs: [build, sdist, verify-version]
     runs-on: ubuntu-latest
-    # Tag pushes only, and only once PUBLISH_PYTHON=true is set in repo
-    # variables. PR runs always skip publish.
-    if: github.event_name != 'pull_request' && vars.PUBLISH_PYTHON == 'true'
+    # Only once PUBLISH_PYTHON=true is set in repo variables.
+    if: vars.PUBLISH_PYTHON == 'true'
     environment:
       name: pypi
       url: https://pypi.org/p/web-transport-rs

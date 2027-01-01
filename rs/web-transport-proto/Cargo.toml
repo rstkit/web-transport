@@ -5,17 +5,16 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/web-transport"
 license = "MIT OR Apache-2.0"
 
-version = "0.6.0"
+version = "0.8.1"
 edition = "2021"
 
 keywords = ["quic", "http3", "webtransport"]
 categories = ["network-programming", "web-programming"]
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
 bytes = "1"
 http = "1"
-sfv = "0.14"
+sfv = "0.17"
 thiserror = "2"
 
 # Just for AsyncRead and AsyncWrite traits
@@ -24,3 +23,10 @@ url = "2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "io-util"] }
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "buffering"
+harness = false

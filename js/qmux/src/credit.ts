@@ -1,3 +1,20 @@
+/** Decide the new receive-window limit to advertise (MAX_DATA / MAX_STREAM_DATA).
+ *
+ * Replenishes only when the remaining advertised window has dropped to at most
+ * half, and always sets the new limit relative to bytes the application has
+ * actually **consumed** (`consumed` is cumulative) — never relative to bytes
+ * received. That keeps the peer's send credit bounded to one `window` ahead of
+ * the reader: a stalled reader stops advancing `consumed`, so the limit stops
+ * moving and the peer's credit drains.
+ *
+ * Returns the new limit, or `null` if no update is warranted.
+ */
+export function replenishWindow(consumed: bigint, currentMax: bigint, window: bigint): bigint | null {
+	if (window === 0n) return null;
+	if (currentMax - consumed <= window / 2n) return consumed + window;
+	return null;
+}
+
 /** Tracks used/max credit for flow control.
  *
  * Mirrors the Rust `Credit` struct. Callers can synchronously try to claim
@@ -9,7 +26,8 @@ export class Credit {
 	#max: bigint;
 	#released = 0n;
 	#closed = false;
-	#waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+	#closeReason?: Error;
+	#waiters = new Set<{ resolve: () => void; reject: (err: Error) => void }>();
 
 	constructor(max: bigint) {
 		this.#used = 0n;
@@ -27,18 +45,35 @@ export class Credit {
 	}
 
 	/** Claim up to `limit` units, waiting until credit is available.
-	 *  Rejects if the credit has been closed. Returns 0n for zero-limit requests. */
-	async claim(limit: bigint): Promise<bigint> {
+	 *  Rejects if the credit has been closed, or with `signal`'s reason once it
+	 *  aborts. Returns 0n for zero-limit requests. */
+	async claim(limit: bigint, signal?: AbortSignal): Promise<bigint> {
 		if (limit === 0n) return 0n;
 
 		while (true) {
-			if (this.#closed) throw new Error("closed");
+			signal?.throwIfAborted();
+			if (this.#closed) throw this.#closeReason ?? new Error("closed");
 
 			const claimed = this.tryClaim(limit);
 			if (claimed > 0n) return claimed;
 
 			await new Promise<void>((resolve, reject) => {
-				this.#waiters.push({ resolve, reject });
+				const onAbort = () => {
+					this.#waiters.delete(waiter);
+					reject(signal?.reason);
+				};
+				const waiter = {
+					resolve: () => {
+						signal?.removeEventListener("abort", onAbort);
+						resolve();
+					},
+					reject: (err: Error) => {
+						signal?.removeEventListener("abort", onAbort);
+						reject(err);
+					},
+				};
+				this.#waiters.add(waiter);
+				signal?.addEventListener("abort", onAbort, { once: true });
 			});
 		}
 	}
@@ -49,22 +84,22 @@ export class Credit {
 		this.#wake();
 	}
 
-	/** Increase the max. Returns false if new_max < current max. */
-	increaseMax(newMax: bigint): boolean {
-		if (newMax < this.#max) return false;
-		if (newMax === this.#max) return true;
+	/** Raise the max to `newMax`. A non-increasing value is stale and ignored,
+	 *  as RFC 9000 §19.9–§19.11 require for MAX_DATA, MAX_STREAM_DATA and MAX_STREAMS. */
+	increaseMax(newMax: bigint): void {
+		if (newMax <= this.#max) return;
 		this.#max = newMax;
 		this.#wake();
-		return true;
 	}
 
-	/** Close the credit, rejecting all pending and future `claim()` calls. */
-	close(): void {
+	/** Close the credit, rejecting all pending and future `claim()` calls.
+	 *  `reason` (if provided) becomes the rejection error; the first reason wins. */
+	close(reason?: Error): void {
 		this.#closed = true;
+		this.#closeReason ??= reason ?? new Error("closed");
 		const waiters = this.#waiters;
-		this.#waiters = [];
-		const err = new Error("closed");
-		for (const { reject } of waiters) reject(err);
+		this.#waiters = new Set();
+		for (const { reject } of waiters) reject(this.#closeReason);
 	}
 
 	/** Set used to max(used, value). Returns false if value > max (flow control violation). */
@@ -108,7 +143,7 @@ export class Credit {
 
 	#wake(): void {
 		const waiters = this.#waiters;
-		this.#waiters = [];
+		this.#waiters = new Set();
 		for (const { resolve } of waiters) resolve();
 	}
 }

@@ -1,21 +1,23 @@
-use boring::ssl::NameType;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::{io, marker::PhantomData};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_quiche::quic::SimpleConnectionIdGenerator;
 use tokio_quiche::settings::{CertificateKind, Hooks, TlsCertificatePaths};
-use tokio_quiche::socket::{QuicListener, SocketCapabilities};
+use tokio_quiche::socket::QuicListener;
 
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
+use crate::ez::socket::capabilities;
 use crate::ez::tls::{DynamicCertHook, StaticCertHook};
 use crate::ez::DriverState;
 
 use super::client::DGRAM_CHANNEL_CAPACITY;
 use super::{
-    CertResolver, Connection, ConnectionError, DefaultMetrics, Driver, Lock, Metrics, Settings,
+    CertResolver, ClientAuth, Connection, ConnectionError, DefaultMetrics, Driver, Lock, Metrics,
+    Settings,
 };
 
 /// Used with [ServerBuilder] to require specific parameters.
@@ -25,7 +27,17 @@ pub struct ServerInit {}
 /// Used with [ServerBuilder] to require at least one listener.
 #[derive(Default)]
 pub struct ServerWithListener {
-    listeners: Vec<QuicListener>,
+    listeners: Vec<Listener>,
+}
+
+/// A listener, in insertion order so [Server::local_addrs] matches the order the
+/// caller added them.
+enum Listener {
+    /// Supplied by the caller and used as-is.
+    Ready(QuicListener),
+    /// Opened by us. It stays a bare socket until the build step, the first
+    /// point where every option affecting it is known.
+    Socket(tokio::net::UdpSocket),
 }
 
 /// Construct a QUIC server using sane defaults.
@@ -34,6 +46,9 @@ pub struct ServerBuilder<M: Metrics = DefaultMetrics, S = ServerInit> {
     metrics: M,
     state: S,
     alpn: Vec<Vec<u8>>,
+    keep_alive: Option<Duration>,
+    gso: bool,
+    client_auth: ClientAuth,
 }
 
 impl Default for ServerBuilder<DefaultMetrics> {
@@ -52,6 +67,9 @@ impl ServerBuilder<DefaultMetrics, ServerInit> {
             metrics: m,
             state: ServerInit {},
             alpn: Vec::new(),
+            keep_alive: None,
+            gso: true,
+            client_auth: ClientAuth::None,
         }
     }
 }
@@ -61,8 +79,11 @@ impl<M: Metrics> ServerBuilder<M, ServerInit> {
         ServerBuilder {
             settings: self.settings,
             metrics: self.metrics,
-            state: ServerWithListener { listeners: vec![] },
+            state: ServerWithListener::default(),
             alpn: self.alpn,
+            keep_alive: self.keep_alive,
+            gso: self.gso,
+            client_auth: self.client_auth,
         }
     }
 
@@ -92,33 +113,48 @@ impl<M: Metrics> ServerBuilder<M, ServerInit> {
         self.settings = settings;
         self
     }
+
+    /// Send a PING to each client on this interval, keeping idle connections alive.
+    ///
+    /// See [ServerBuilder::with_keep_alive](ServerBuilder::<M, ServerWithListener>::with_keep_alive).
+    pub fn with_keep_alive(mut self, interval: Duration) -> Self {
+        self.keep_alive = Some(interval);
+        self
+    }
+
+    /// Enable UDP generic segmentation offload (GSO), on by default.
+    ///
+    /// See [ServerBuilder::with_gso](ServerBuilder::<M, ServerWithListener>::with_gso).
+    pub fn with_gso(mut self, enabled: bool) -> Self {
+        self.gso = enabled;
+        self
+    }
+
+    /// Authenticate clients with mTLS.
+    ///
+    /// Defaults to [ClientAuth::None].
+    pub fn with_client_auth(mut self, auth: ClientAuth) -> Self {
+        self.client_auth = auth;
+        self
+    }
 }
 
 impl<M: Metrics> ServerBuilder<M, ServerWithListener> {
     /// Configure the server to use the provided QUIC listener.
+    ///
+    /// The listener is used as-is: it carries its own capabilities and
+    /// connection ID generator, so [ServerBuilder::with_gso] does not apply.
     pub fn with_listener(mut self, listener: QuicListener) -> Self {
-        self.state.listeners.push(listener);
+        self.state.listeners.push(Listener::Ready(listener));
         self
     }
 
     /// Listen for incoming packets on the given socket.
-    pub fn with_socket(self, socket: std::net::UdpSocket) -> io::Result<Self> {
+    pub fn with_socket(mut self, socket: std::net::UdpSocket) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
         let socket = tokio::net::UdpSocket::from_std(socket)?;
-
-        // TODO Modify quiche to add other platform support.
-        #[cfg(target_os = "linux")]
-        let capabilities = SocketCapabilities::apply_all_and_get_compatibility(&socket);
-        #[cfg(not(target_os = "linux"))]
-        let capabilities = SocketCapabilities::default();
-
-        let listener = QuicListener {
-            socket,
-            cid_generator: Arc::new(SimpleConnectionIdGenerator),
-            capabilities,
-        };
-
-        Ok(self.with_listener(listener))
+        self.state.listeners.push(Listener::Socket(socket));
+        Ok(self)
     }
 
     /// Listen for incoming packets on the given address.
@@ -129,8 +165,44 @@ impl<M: Metrics> ServerBuilder<M, ServerWithListener> {
     }
 
     /// Use the provided [Settings] instead of the defaults.
+    ///
+    /// **NOTE**: [Settings::verify_peer] is ignored; use [ServerBuilder::with_client_auth]
+    /// to verify client certificates.
     pub fn with_settings(mut self, settings: Settings) -> Self {
         self.settings = settings;
+        self
+    }
+
+    /// Send a PING to each client on this interval, keeping idle connections alive.
+    ///
+    /// Disabled by default. A server usually wants to let idle clients time out
+    /// rather than hold them open, so reach for this only when something in the
+    /// path (a NAT or load balancer) drops silent flows sooner than
+    /// [Settings::max_idle_timeout] would.
+    pub fn with_keep_alive(mut self, interval: Duration) -> Self {
+        self.keep_alive = Some(interval);
+        self
+    }
+
+    /// Enable UDP generic segmentation offload (GSO), on by default.
+    ///
+    /// GSO cuts syscall overhead at high throughput by handing the kernel
+    /// several packets at once, but some NICs and virtual network stacks
+    /// mishandle it. Turn it off if large sends are being dropped.
+    ///
+    /// This applies to sockets from [ServerBuilder::with_socket] and
+    /// [ServerBuilder::with_bind] only, not to a [ServerBuilder::with_listener]
+    /// listener. Only Linux supports GSO; elsewhere this does nothing.
+    pub fn with_gso(mut self, enabled: bool) -> Self {
+        self.gso = enabled;
+        self
+    }
+
+    /// Authenticate clients with mTLS.
+    ///
+    /// Defaults to [ClientAuth::None].
+    pub fn with_client_auth(mut self, auth: ClientAuth) -> Self {
+        self.client_auth = auth;
         self
     }
 
@@ -139,25 +211,46 @@ impl<M: Metrics> ServerBuilder<M, ServerWithListener> {
         mut self,
         chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
-    ) -> io::Result<Server<M>> {
+    ) -> io::Result<Server> {
+        self.client_auth.validate()?;
+
         let alpn = std::mem::take(&mut self.alpn);
-        let hook = StaticCertHook { chain, key, alpn };
+        let client_auth = std::mem::take(&mut self.client_auth);
+        let hook = StaticCertHook {
+            chain,
+            key,
+            alpn,
+            client_auth,
+        };
 
         self.build_with_hook(Arc::new(hook))
     }
 
     /// Configure the server to use a dynamic certificate resolver for TLS.
-    pub fn with_cert_resolver(mut self, resolver: Arc<dyn CertResolver>) -> io::Result<Server<M>> {
+    pub fn with_cert_resolver(mut self, resolver: Arc<dyn CertResolver>) -> io::Result<Server> {
+        self.client_auth.validate()?;
+
         let alpn = std::mem::take(&mut self.alpn);
-        let hook = DynamicCertHook { resolver, alpn };
+        let client_auth = std::mem::take(&mut self.client_auth);
+        let hook = DynamicCertHook {
+            resolver,
+            alpn,
+            client_auth,
+        };
 
         self.build_with_hook(Arc::new(hook))
     }
 
     fn build_with_hook(
-        self,
+        mut self,
         hook: Arc<dyn tokio_quiche::quic::ConnectionHook + Send + Sync>,
-    ) -> io::Result<Server<M>> {
+    ) -> io::Result<Server> {
+        // quiche applies `verify_peer` *after* the hook and would overwrite the
+        // verification mode installed there, downgrading a required client
+        // certificate to an optional one. On a server the same knob is expressed
+        // by [ClientAuth], which the hook has already applied.
+        self.settings.verify_peer = false;
+
         // ConnectionHook is only invoked when tls_cert is set, so we provide a dummy.
         let dummy_tls = TlsCertificatePaths {
             cert: "",
@@ -169,24 +262,43 @@ impl<M: Metrics> ServerBuilder<M, ServerWithListener> {
             connection_hook: Some(hook),
         };
 
-        // Capture local addresses before the listeners are consumed.
-        let local_addrs: Vec<SocketAddr> = self
+        let listeners: Vec<QuicListener> = self
             .state
             .listeners
-            .iter()
-            .map(|l| l.socket.local_addr().unwrap())
+            .into_iter()
+            .map(|listener| match listener {
+                Listener::Ready(listener) => listener,
+                Listener::Socket(socket) => QuicListener {
+                    capabilities: capabilities(&socket, self.gso),
+                    socket,
+                    cid_generator: Arc::new(SimpleConnectionIdGenerator),
+                },
+            })
             .collect();
 
+        // Capture local addresses before the listeners are consumed.
+        let local_addrs: Vec<SocketAddr> = listeners
+            .iter()
+            .map(|l| l.socket.local_addr())
+            .collect::<io::Result<_>>()?;
+
         let params = tokio_quiche::ConnectionParams::new_server(self.settings, dummy_tls, hooks);
-        let server =
-            tokio_quiche::listen_with_capabilities(self.state.listeners, params, self.metrics)?;
-        Ok(Server::new(server, local_addrs))
+        let server = tokio_quiche::listen_with_capabilities(listeners, params, self.metrics)?;
+        Ok(Server::new(server, local_addrs, self.keep_alive))
     }
 }
 
-/// A pre-accepted QUIC connection with the TLS handshake already complete.
+/// An incoming QUIC connection whose TLS handshake is still in flight.
 ///
-/// The peer address is available before calling [Incoming::accept].
+/// Only the addresses are known at this point, which is enough to [reject](Incoming::reject)
+/// a peer without paying for a handshake. Everything the handshake establishes —
+/// ALPN, SNI, peer certificates — lives on the [Connection] returned by
+/// [Incoming::accept], because none of it exists yet: the ClientHello is still an
+/// unparsed packet.
+///
+/// To choose a certificate or refuse a connection based on SNI, use
+/// [ServerBuilder::with_cert_resolver], which runs while the handshake is in
+/// progress — the last point where the server can still decide.
 pub struct Incoming {
     connection: Connection,
     driver: Lock<DriverState>,
@@ -203,18 +315,6 @@ impl Incoming {
         self.connection.local_addr()
     }
 
-    /// Returns the negotiated ALPN protocol, if the handshake has completed.
-    pub fn alpn(&self) -> Option<Vec<u8>> {
-        self.driver.lock().alpn().map(|a| a.to_vec())
-    }
-
-    /// Returns the SNI server name from the TLS ClientHello.
-    ///
-    /// Available immediately, before [Incoming::accept] is called.
-    pub fn server_name(&self) -> Option<String> {
-        self.driver.lock().server_name().map(|s| s.to_string())
-    }
-
     /// Reject the connection with an error code and reason.
     ///
     /// This is equivalent to [Connection::close].
@@ -227,95 +327,80 @@ impl Incoming {
     /// Returns the connection once the handshake is complete, or an error if the connection
     /// is closed before the handshake finishes.
     pub async fn accept(self) -> Result<Connection, ConnectionError> {
-        use std::future::poll_fn;
-
         // Wait for handshake to complete
-        poll_fn(|cx| self.driver.lock().poll_handshake(cx.waker())).await?;
+        kio::wait(|waiter| self.driver.lock().poll_handshake(waiter)).await?;
 
         Ok(self.connection)
     }
 }
 
 /// A QUIC server that accepts new connections.
-pub struct Server<M: Metrics = DefaultMetrics> {
-    accept: mpsc::Receiver<Incoming>,
+pub struct Server {
+    accept: mpsc::Receiver<io::Result<Incoming>>,
     local_addrs: Vec<SocketAddr>,
-    // Cancels socket tasks when dropped.
-    #[allow(dead_code)]
-    tasks: JoinSet<io::Result<()>>,
-    _metrics: PhantomData<M>,
 }
 
-impl<M: Metrics> Server<M> {
-    fn new(
+impl Server {
+    fn new<M: Metrics>(
         sockets: Vec<tokio_quiche::QuicConnectionStream<M>>,
         local_addrs: Vec<SocketAddr>,
+        keep_alive: Option<Duration>,
     ) -> Self {
         let mut tasks = JoinSet::default();
 
-        let accept = mpsc::channel(sockets.len());
-
+        let (tx, accept) = mpsc::channel(sockets.len());
         for socket in sockets {
-            let accept = accept.0.clone();
-            // TODO close all when one errors
-            tasks.spawn(Self::run_socket(socket, accept));
+            tasks.spawn(Self::run_socket(socket, tx.clone(), keep_alive));
         }
 
+        // Supervise listeners even while the application isn't polling accept.
+        tokio::spawn(async move {
+            loop {
+                let result = tokio::select! {
+                    _ = tx.closed() => return,
+                    result = tasks.join_next() => result,
+                };
+                let err = match result {
+                    None => return,
+                    Some(Ok(Ok(()))) => continue,
+                    Some(Ok(Err(err))) => err,
+                    Some(Err(err)) => err.into(),
+                };
+                tasks.shutdown().await;
+                let _ = tx.send(Err(err)).await;
+                return;
+            }
+        });
+
         Self {
-            accept: accept.1,
+            accept,
             local_addrs,
-            _metrics: PhantomData,
-            tasks,
         }
     }
 
-    async fn run_socket(
+    async fn run_socket<M: Metrics>(
         socket: tokio_quiche::QuicConnectionStream<M>,
-        accept: mpsc::Sender<Incoming>,
+        accept: mpsc::Sender<io::Result<Incoming>>,
+        keep_alive: Option<Duration>,
     ) -> io::Result<()> {
         let mut rx = socket.into_inner();
         while let Some(initial) = rx.recv().await {
-            let mut initial = initial?;
+            let initial = initial?;
 
-            // Capture the SNI server name from the TLS ClientHello before starting the handshake.
-            let server_name = initial
-                .ssl_mut()
-                .servername(NameType::HOST_NAME)
-                .map(|s| s.to_string());
-
-            let accept_bi = flume::unbounded();
-            let accept_uni = flume::unbounded();
-            let dgram_in = flume::bounded(DGRAM_CHANNEL_CAPACITY);
             let dgram_out = flume::bounded(DGRAM_CHANNEL_CAPACITY);
             let dgram_max = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
             let state = Lock::new(DriverState::new(true));
-            state.lock().set_server_name(server_name);
-            let session = Driver::new(
-                state.clone(),
-                accept_bi.0,
-                accept_uni.0,
-                dgram_in.0,
-                dgram_out.1,
-                dgram_max.clone(),
-            );
+            let session = Driver::new(state.clone(), dgram_out.1, dgram_max.clone(), keep_alive);
 
             let inner = initial.start(session);
-            let connection = Connection::new(
-                inner,
-                state.clone(),
-                accept_bi.1,
-                accept_uni.1,
-                dgram_in.1,
-                dgram_out.0,
-                dgram_max,
-            );
+            let connection = Connection::new(inner, state.clone(), dgram_out.0, dgram_max);
             let incoming = Incoming {
                 connection,
                 driver: state,
             };
 
-            if accept.send(incoming).await.is_err() {
+            if accept.send(Ok(incoming)).await.is_err() {
                 return Ok(());
             }
         }
@@ -325,9 +410,10 @@ impl<M: Metrics> Server<M> {
 
     /// Accept a new QUIC [Incoming] from a client.
     ///
-    /// Returns `None` when the server is shutting down.
-    pub async fn accept(&mut self) -> Option<Incoming> {
-        self.accept.recv().await
+    /// A listener failure stops all listeners and returns the error once.
+    /// Returns `Ok(None)` when the server has shut down.
+    pub async fn accept(&mut self) -> io::Result<Option<Incoming>> {
+        self.accept.recv().await.transpose()
     }
 
     /// Returns the local addresses of all listeners.
@@ -335,3 +421,6 @@ impl<M: Metrics> Server<M> {
         &self.local_addrs
     }
 }
+
+#[cfg(test)]
+mod test;

@@ -23,25 +23,61 @@ QUIC datagrams are unordered, unreliable, and not flow-controlled.
 Both endpoints can send datagrams below the MTU size (~1.2kb minimum) and they might arrive out of order or not at all.
 They are basically UDP packets, except they are encrypted and congestion controlled.
 
+For package and backend choices, including a comparison with wtransport, see the
+[selection guide](PACKAGE-SELECTION.md).
+
 # Crates
 
-This project is broken up into quite a few different crates:
+The Rust workspace contains these crates under [`rs/`](rs/):
 
--   [web-transport](web-transport) provides a generic interface, delegating to [web-transport-quinn](web-transport-quinn) or [web-transport-wasm](web-transport-wasm) depending on the platform.
--   [web-transport-quinn](web-transport-quinn) mirrors the [Quinn API](https://docs.rs/quinn/latest/quinn/index.html), abstracting away the HTTP/3 setup.
--   [web-transport-noq](web-transport-noq) mirrors the [Noq API](https://docs.rs/noq/latest/noq/index.html), a Quinn fork with the same surface area.
--   [web-transport-wasm](web-transport-wasm) wraps the [browser API](https://developer.mozilla.org/en-US/docs/Web/API/WebTransport_API)
--   [web-transport-ffi](rs/web-transport-ffi) exposes the WebTransport client/server through [UniFFI](https://mozilla.github.io/uniffi-rs/) for Python, Kotlin, and Swift.
-- [qmux](qmux) implements QMux (draft-ietf-quic-qmux) over TCP/TLS/WebSocket, with backwards compatibility for the legacy WebTransport-over-WebSocket wire format.
-- [web-transport-trait](web-transport-trait) defines an async trait, currently implemented by [web-transport-quinn](web-transport-quinn) and [qmux](qmux).
--   [web-transport-proto](web-transport-proto) a bare minimum implementation of HTTP/3 just to establish the WebTransport session.
+- [web-transport](rs/web-transport) provides a platform-selected API backed by Quinn or the browser WebTransport API.
+- [web-transport-trait](rs/web-transport-trait) defines async and poll-based interfaces for sessions and streams on native and WASM targets.
+- [web-transport-proto](rs/web-transport-proto) implements the [HTTP/3 handshake](rs/web-transport-proto/README.md#handshake-compatibility) for WebTransport and shared protocol primitives.
+- [web-transport-quinn](rs/web-transport-quinn) wraps Quinn with WebTransport session setup.
+- [web-transport-noq](rs/web-transport-noq) wraps Noq, a Quinn fork, with WebTransport session setup.
+- [web-transport-quiche](rs/web-transport-quiche) wraps Quiche through tokio-quiche with WebTransport session setup.
+- [web-transport-iroh](rs/web-transport-iroh) runs WebTransport over iroh connections.
+- [web-transport-wasm](rs/web-transport-wasm) wraps the browser WebTransport API.
+- [qmux](rs/qmux) implements QMux over TCP, TLS, Unix domain sockets, and WebSockets, including the legacy WebTransport-over-WebSocket wire format.
+- [web-transport-node](rs/web-transport-node) exposes the Quinn backend through NAPI-RS for the Node.js package.
+- [web-transport-ffi](rs/web-transport-ffi) exposes the Quinn backend through UniFFI for Python, Kotlin, and Swift.
+
+## JavaScript workspace
+
+- [@moq/qmux](js/qmux) implements QMux over WebSockets.
+- [@moq/web-socket-stream](js/web-socket-stream) provides a WebSocketStream ponyfill and polyfill.
+- [@moq/web-transport](js/web-transport) provides a Node.js WebTransport client and server through the native Node bridge.
 
 ## Language bindings
 
-Built from `rs/web-transport-ffi` via UniFFI; all three release workflows fire from a single `web-transport-ffi-v*` tag.
+UniFFI generates the bindings from `rs/web-transport-ffi`. Each `web-transport-ffi-v*` tag triggers two release workflows, one for Python and one shared by Kotlin and Swift.
 
 | Language | Package                                                                      | Source       |
 |----------|------------------------------------------------------------------------------|--------------|
-| Python   | [`web-transport-rs`](https://pypi.org/project/web-transport-rs/) (PyPI)      | `py/web-transport` |
-| Kotlin   | `dev.moq:web-transport` (Maven Central)                                      | `kt/`        |
-| Swift    | `WebTransportFFI.xcframework.zip` (attached to GitHub Releases)              | `swift/`     |
+| Python   | [`web-transport-rs`](https://pypi.org/project/web-transport-rs/) (PyPI)      | [py/web-transport](py/web-transport) |
+| Kotlin   | `dev.moq:web-transport` (Maven Central)                                      | [kt/](kt/)   |
+| Swift    | `web-transport-ffi-<version>-swift.tar.gz` (Swift package with XCFramework)   | [swift/](swift/) |
+
+### Runtime coverage
+
+CI runs no checks on pull requests. Before pushing a change that can affect a binding (any Rust, FFI, build script, or workspace change), run its runtime test on the listed host. The release workflows build every platform only when a `web-transport-ffi-v*` tag is pushed. Mobile emulators are out of scope; Android and iOS are only cross-compiled by those release builds.
+
+| Package | Host | Command |
+|---------|------|---------|
+| Python  | Linux | `nix develop --command ./py/web-transport/test-wheel.sh` |
+| Node    | Linux | `nix develop --command bun run --cwd js/web-transport test:runtime` |
+| Kotlin/JVM | Linux | `nix develop --command just test-kotlin` |
+| Swift   | macOS | `just test-swift` |
+| WASM (browser) | Linux | `nix develop --command just test-browser` (setup in [rs/web-transport-wasm](rs/web-transport-wasm/README.md#testing)) |
+
+## Quests
+
+Development plans live in [`quest/`](quest/README.md). Install
+[Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on `PATH` before
+entering `nix develop`, then run `quest guide` for the workflow.
+To read the guide at the locked revision, use `nix run .#quest -- guide`.
+
+Restart your agent session after setup to load the quest skills. Use
+`$quest-plan` in Codex or `/quest-plan` in Claude Code to plan work, and
+`$quest-import` or `/quest-import` to bring in GitHub issues. `quest check`
+validates the tree and runs as part of `just check`.

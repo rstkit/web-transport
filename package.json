@@ -4,15 +4,18 @@
 	"type": "module",
 	"workspaces": [
 		"js/qmux",
-		"js/web-demo",
+		"js/web-socket-stream",
 		"js/web-transport"
 	],
 	"scripts": {
 		"check": "biome check",
-		"fix": "biome check --fix"
+		"fix": "biome check --fix",
+		"test:browser": "playwright test --config rs/web-transport-wasm/browser/playwright.config.ts"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.2.2",
-		"publint": "^0.3.18"
+		"@biomejs/biome": "^2.6.11",
+		"@playwright/test": "1.66.1",
+		"publint": "^0.3.25",
+		"typescript": "7.1.2"
 	}
 }

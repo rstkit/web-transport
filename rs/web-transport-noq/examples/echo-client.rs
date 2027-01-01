@@ -1,8 +1,8 @@
-use std::{fs, io, path};
+use std::path;
 
 use anyhow::Context;
 use clap::Parser;
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{pem::PemObject, CertificateDer};
 use url::Url;
 use web_transport_noq::proto::ConnectRequest;
 
@@ -46,10 +46,8 @@ async fn main() -> anyhow::Result<()> {
         client.dangerous().with_no_certificate_verification()?
     } else if let Some(path) = &args.tls_cert {
         // Read the PEM certificate chain
-        let chain = fs::File::open(path).context("failed to open cert file")?;
-        let mut chain = io::BufReader::new(chain);
-
-        let chain: Vec<CertificateDer> = rustls_pemfile::certs(&mut chain)
+        let chain: Vec<CertificateDer> = CertificateDer::pem_file_iter(path)
+            .context("failed to open cert file")?
             .collect::<Result<_, _>>()
             .context("failed to load certs")?;
 
@@ -63,18 +61,19 @@ async fn main() -> anyhow::Result<()> {
         client.with_system_roots()?
     };
 
-    tracing::info!(url = %args.url, "connecting");
-
     // Connect to the given URL.
     let mut request = ConnectRequest::new(args.url);
     if let Some(protocol) = &args.protocol {
         request = request.with_protocol(protocol);
     }
+
+    // The Debug output redacts credentials, such as the query and header values.
+    tracing::info!(?request, "connecting");
     let session = client.connect(request).await?;
 
     tracing::info!("connected");
 
-    match (&args.protocol, &session.response().protocol) {
+    match (&args.protocol, session.protocol()) {
         (Some(_), Some(protocol)) => {
             tracing::info!(%protocol, "negotiated protocol");
         }
@@ -102,6 +101,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(msg = %String::from_utf8_lossy(&msg), "recv");
 
     session.close(42069, b"bye");
+    // Keep the runtime alive for best-effort peer delivery; runtime shutdown
+    // still closes locally, but cannot promise delivery or connection draining.
     session.closed().await;
 
     Ok(())

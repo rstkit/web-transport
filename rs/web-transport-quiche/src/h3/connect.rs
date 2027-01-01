@@ -7,31 +7,30 @@ use crate::ez;
 /// An error returned when exchanging the HTTP/3 CONNECT handshake.
 #[derive(Error, Debug, Clone)]
 pub enum ConnectError {
-    #[error("quic stream was closed early")]
-    UnexpectedEnd,
-
-    #[error("protocol error: {0}")]
+    /// The CONNECT message could not be encoded or decoded.
+    #[error("protocol error")]
     Proto(#[from] web_transport_proto::ConnectError),
 
+    /// The underlying QUIC connection failed.
     #[error("connection error")]
     Connection(#[from] ez::ConnectionError),
 
+    /// The CONNECT stream failed.
     #[error("stream error")]
     Stream(#[from] ez::StreamError),
 
-    #[error("http error status: {0}")]
-    Status(http::StatusCode),
+    #[error("http error status: {}", .0.status)]
+    /// The peer rejected the session; includes its status, protocol and headers.
+    Status(Box<ConnectResponse>),
 }
 
 /// An HTTP/3 CONNECT request/response for establishing a WebTransport session.
 pub struct Connecting {
-    // The request that was sent by the client.
+    /// The CONNECT request received from the client.
     pub request: ConnectRequest,
 
-    // A reference to the send/recv stream, so we don't close it until dropped.
+    // The CONNECT stream, kept open for the session's lifetime.
     send: ez::SendStream,
-
-    #[allow(dead_code)]
     recv: ez::RecvStream,
 }
 
@@ -39,7 +38,7 @@ impl Connecting {
     /// Accept an HTTP/3 CONNECT request from the client.
     ///
     /// This is called by the server to receive the CONNECT request.
-    pub async fn accept(conn: &ez::Connection) -> Result<Self, ConnectError> {
+    pub(crate) async fn accept(conn: &ez::Connection) -> Result<Self, ConnectError> {
         // Accept the stream that will be used to send the HTTP CONNECT request.
         // If they try to send any other type of HTTP request, we will error out.
         let (send, mut recv) = conn.accept_bi().await?;
@@ -55,14 +54,15 @@ impl Connecting {
         })
     }
 
-    pub async fn ok(self) -> Result<Connected, ConnectError> {
-        self.respond(ConnectResponse::OK).await
+    #[cfg(test)]
+    pub(crate) async fn ok(self) -> Result<Connected, ConnectError> {
+        self.respond(ConnectResponse::default()).await
     }
 
     /// Send an HTTP/3 CONNECT response to the client.
     ///
     /// This is called by the server to accept or reject the connection.
-    pub async fn respond(
+    pub(crate) async fn respond(
         mut self,
         response: impl Into<ConnectResponse>,
     ) -> Result<Connected, ConnectError> {
@@ -79,9 +79,21 @@ impl Connecting {
         })
     }
 
-    pub async fn reject(self, status: http::StatusCode) -> Result<(), ConnectError> {
-        let mut connect = self.respond(status).await?;
-        connect.send.finish()?;
+    /// Reject the CONNECT request with a status code or a response containing headers.
+    ///
+    /// Waits for delivery or peer termination, subject to the QUIC idle timeout.
+    /// Cancel the future to impose an application deadline.
+    pub(crate) async fn reject(
+        self,
+        response: impl Into<ConnectResponse>,
+    ) -> Result<(), ConnectError> {
+        let mut connect = self.respond(response).await?;
+        // RFC 9114 §4.1.1: a complete response can stop the request with H3_NO_ERROR.
+        connect.recv.stop(0x100);
+        match connect.send.rejected().await {
+            Ok(()) | Err(ez::StreamError::Connection(ez::ConnectionError::Remote(..))) => (),
+            Err(err) => return Err(err.into()),
+        }
         Ok(())
     }
 }
@@ -94,7 +106,7 @@ impl core::ops::Deref for Connecting {
     }
 }
 
-pub struct Connected {
+pub(crate) struct Connected {
     // The request that was sent by the client.
     pub request: ConnectRequest,
 
@@ -130,7 +142,7 @@ impl Connected {
 
         // Throw an error if we didn't get a 200 OK.
         if response.status != http::StatusCode::OK {
-            return Err(ConnectError::Status(response.status));
+            return Err(ConnectError::Status(Box::new(response)));
         }
 
         Ok(Self {

@@ -1,8 +1,4 @@
 //! WebTransport client wrapped for UniFFI.
-//!
-//! Mirrors `rs/web-transport-python/src/client.rs` with PyO3 replaced by
-//! `#[uniffi::export]` and the `ring` crypto provider replaced by either
-//! `aws-lc-rs` (default) or `ring` (feature-gated).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,16 +6,19 @@ use std::time::Duration;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::CertificateDer;
 
-use crate::error::{map_client_error, WebTransportError};
+use crate::error::{map_client_error, report, WebTransportError};
 use crate::ffi::RUNTIME;
 use crate::session::Session;
 
 /// Congestion control algorithm exposed via UniFFI.
 #[derive(Debug, Clone, Copy, Default, uniffi::Enum)]
 pub enum CongestionControl {
+    /// Use Quinn's default congestion controller.
     #[default]
     Default,
+    /// Use CUBIC to favor throughput.
     Throughput,
+    /// Use BBR to favor low latency.
     LowLatency,
 }
 
@@ -29,13 +28,19 @@ pub enum CongestionControl {
 /// `no_cert_verification` are mutually exclusive.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ClientConfig {
+    /// Accepted SHA-256 fingerprints of the DER server certificate, or None for platform trust.
     #[uniffi(default = None)]
     pub server_certificate_hashes: Option<Vec<Vec<u8>>>,
+    /// Skip server certificate verification. Unsafe outside tests.
     #[uniffi(default = false)]
     pub no_cert_verification: bool,
-    pub congestion_control: CongestionControl,
+    /// Congestion controller for new connections.
+    #[uniffi(default = None)]
+    pub congestion_control: Option<CongestionControl>,
+    /// Idle timeout in seconds, or None to impose no local timeout.
     #[uniffi(default = Some(30.0))]
     pub max_idle_timeout_secs: Option<f64>,
+    /// Interval between keep-alive probes in seconds, or None to disable them.
     #[uniffi(default = None)]
     pub keep_alive_interval_secs: Option<f64>,
 }
@@ -45,17 +50,17 @@ impl Default for ClientConfig {
         Self {
             server_certificate_hashes: None,
             no_cert_verification: false,
-            congestion_control: CongestionControl::Default,
+            congestion_control: None,
             max_idle_timeout_secs: Some(30.0),
             keep_alive_interval_secs: None,
         }
     }
 }
 
+/// A reusable endpoint for opening outgoing WebTransport sessions.
 #[derive(uniffi::Object)]
 pub struct Client {
-    inner: web_transport_quinn::Client,
-    endpoint: quinn::Endpoint,
+    pub(crate) inner: web_transport_quinn::Client,
 }
 
 #[uniffi::export]
@@ -69,7 +74,7 @@ impl Client {
             ));
         }
 
-        let provider = Arc::new(default_crypto_provider());
+        let provider = web_transport_quinn::crypto::default_provider();
 
         let tls_builder = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -91,21 +96,17 @@ impl Client {
                 .with_custom_certificate_verifier(fingerprints)
                 .with_no_client_auth()
         } else {
-            let mut roots = rustls::RootCertStore::empty();
-            let native = rustls_native_certs::load_native_certs();
-            // Errors loading individual certs are non-fatal; we still want
-            // whatever the platform yielded.
-            for cert in native.certs {
-                let _ = roots.add(cert);
-            }
+            let verifier = platform_verifier(provider.clone())
+                .map_err(|e| WebTransportError::invalid(format!("platform verifier: {e}")))?;
             tls_builder
-                .with_root_certificates(roots)
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
                 .with_no_client_auth()
         };
 
         tls_config.alpn_protocols = vec![web_transport_quinn::ALPN.as_bytes().to_vec()];
 
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = web_transport_quinn::default_transport_config();
         transport.max_idle_timeout(
             config
                 .max_idle_timeout_secs
@@ -123,7 +124,7 @@ impl Client {
                 .transpose()
                 .map_err(|_| WebTransportError::invalid("invalid keep_alive_interval_secs"))?,
         );
-        match config.congestion_control {
+        match config.congestion_control.unwrap_or_default() {
             CongestionControl::Default => {}
             CongestionControl::Throughput => {
                 transport.congestion_controller_factory(Arc::new(
@@ -137,21 +138,14 @@ impl Client {
             }
         }
 
-        let quic_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
-            .map_err(|e| WebTransportError::invalid(format!("QUIC config: {e}")))?;
+        let quic_config = web_transport_quinn::crypto::QuicClientConfig::try_from(tls_config)
+            .map_err(|e| WebTransportError::invalid(format!("QUIC config: {}", report(e))))?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(quic_config));
         client_config.transport_config(transport.into());
 
         let _guard = RUNTIME.enter();
-        let endpoint = quinn::Endpoint::client("[::]:0".parse().unwrap())
-            .or_else(|_| quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()))
-            .map_err(|e| WebTransportError::Io(format!("failed to create endpoint: {e}")))?;
-
-        let client = web_transport_quinn::Client::new(endpoint.clone(), client_config);
-
         Ok(Arc::new(Self {
-            inner: client,
-            endpoint,
+            inner: web_transport_quinn::Client::from(client_config),
         }))
     }
 
@@ -178,15 +172,15 @@ impl Client {
         let var_code = quinn::VarInt::from_u64(code)
             .map_err(|_| WebTransportError::invalid("code must be < 2^62"))?;
         let _guard = RUNTIME.enter();
-        self.endpoint.close(var_code, reason.as_bytes());
+        self.inner.close(var_code, reason.as_bytes());
         Ok(())
     }
 
-    /// Wait until all connections have shut down cleanly.
+    /// Wait for bound endpoints to drain; close first to prevent new connections.
     pub async fn wait_closed(&self) {
-        let endpoint = self.endpoint.clone();
+        let client = self.inner.clone();
         let handle = RUNTIME.spawn(async move {
-            endpoint.wait_idle().await;
+            client.wait_idle().await;
         });
         let _ = handle.await;
     }
@@ -195,28 +189,20 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         let _guard = RUNTIME.enter();
-        self.endpoint.close(quinn::VarInt::from_u32(0), b"");
+        self.inner.close(quinn::VarInt::from_u32(0), b"");
     }
 }
 
-// ---------------------------------------------------------------------------
-// Crypto provider selection (matches feature gates in Cargo.toml).
-// ---------------------------------------------------------------------------
-
-fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
-    #[cfg(feature = "aws-lc-rs")]
-    {
-        rustls::crypto::aws_lc_rs::default_provider()
-    }
-    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-    {
-        rustls::crypto::ring::default_provider()
-    }
-    #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
-    {
-        compile_error!("web-transport-ffi requires one of: aws-lc-rs, ring");
-    }
+/// Verify with the OS trust store; Android falls back to webpki roots until initialized.
+#[cfg(not(target_os = "android"))]
+fn platform_verifier(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<Arc<dyn ServerCertVerifier>, rustls::Error> {
+    Ok(Arc::new(rustls_platform_verifier::Verifier::new(provider)?))
 }
+
+#[cfg(target_os = "android")]
+use crate::android::verifier as platform_verifier;
 
 // ---------------------------------------------------------------------------
 // Certificate verifiers — preserved from web-transport-python.
@@ -237,7 +223,7 @@ impl ServerCertVerifier for ServerFingerprints {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let cert_hash = sha256(&self.provider, end_entity)?;
+        let cert_hash = web_transport_quinn::crypto::sha256(&self.provider, end_entity)?;
         if self.fingerprints.iter().any(|fp| fp == cert_hash.as_ref()) {
             return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
@@ -329,25 +315,6 @@ impl ServerCertVerifier for NoCertificateVerification {
     }
 }
 
-fn sha256(
-    provider: &Arc<rustls::crypto::CryptoProvider>,
-    cert: &CertificateDer<'_>,
-) -> Result<rustls::crypto::hash::Output, rustls::Error> {
-    let hash_provider = provider
-        .cipher_suites
-        .iter()
-        .find_map(|suite| {
-            let hp = suite.tls13()?.common.hash_provider;
-            if hp.algorithm() == rustls::crypto::hash::HashAlgorithm::SHA256 {
-                Some(hp)
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| rustls::Error::General("crypto provider missing SHA-256".into()))?;
-    Ok(hash_provider.hash(cert))
-}
-
 // ---------------------------------------------------------------------------
 // Helper used by server.rs for TLS configuration.
 // ---------------------------------------------------------------------------
@@ -363,8 +330,8 @@ pub(crate) fn build_server_tls(
     let key = rustls::pki_types::PrivateKeyDer::try_from(private_key)
         .map_err(|e| WebTransportError::invalid(format!("invalid private key: {e}")))?;
 
-    let provider = default_crypto_provider();
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+    let provider = web_transport_quinn::crypto::default_provider();
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| WebTransportError::invalid(format!("TLS config: {e}")))?
         .with_no_client_auth()

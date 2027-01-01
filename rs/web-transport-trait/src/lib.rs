@@ -1,3 +1,8 @@
+//! Transport-independent interfaces for WebTransport sessions, streams, and statistics.
+
+#![warn(missing_docs)]
+
+pub mod poll;
 mod util;
 
 use std::future::Future;
@@ -6,11 +11,41 @@ use std::time::Duration;
 pub use crate::util::{MaybeSend, MaybeSync};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+/// A snapshot of locally initiated transport streams.
+///
+/// Counts describe backend protocol state, not application stream handles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Streams {
+    /// Bidirectional streams initiated by this endpoint.
+    pub bidi: StreamState,
+    /// Unidirectional streams initiated by this endpoint.
+    pub uni: StreamState,
+}
+
+/// Stream occupancy and remaining opening credit for one direction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamState {
+    /// Streams not yet fully closed by the transport. A bidirectional stream
+    /// remains open until both halves are closed, including transport retirement.
+    pub open: u64,
+    /// Additional stream IDs permitted by the peer's current cumulative limit.
+    ///
+    /// Closing a stream does not directly restore this credit: it increases only
+    /// when the peer grants more. This is not a fixed concurrent capacity.
+    pub available: u64,
+}
+
 /// Connection-level statistics.
 ///
 /// Methods return `Option` — `None` means the implementation doesn't track
 /// this metric, while `Some(0)` means actually zero.
 pub trait Stats {
+    /// Locally initiated stream occupancy and remaining opening credit, sampled
+    /// together. `None` means the backend cannot report this snapshot.
+    fn streams(&self) -> Option<Streams> {
+        None
+    }
+
     /// Total bytes sent over the connection, including retransmissions and overhead.
     fn bytes_sent(&self) -> Option<u64> {
         None
@@ -76,8 +111,11 @@ pub trait Error: std::error::Error + MaybeSend + MaybeSync + 'static {
 /// The session can be cloned to create multiple handles.
 /// The session will be closed on drop.
 pub trait Session: Clone + MaybeSend + MaybeSync + 'static {
+    /// Writable stream half returned by this session.
     type SendStream: SendStream;
+    /// Readable stream half returned by this session.
     type RecvStream: RecvStream;
+    /// Failure reported by a session operation.
     type Error: Error;
 
     /// Block until the peer creates a new unidirectional stream.
@@ -114,7 +152,11 @@ pub trait Session: Clone + MaybeSend + MaybeSync + 'static {
     /// The maximum size of a datagram that can be sent.
     fn max_datagram_size(&self) -> usize;
 
-    /// Return the negotiated WebTransport subprotocol, if any.
+    /// Return the application protocol negotiated for this session, if any.
+    ///
+    /// For WebTransport over HTTP/3 this is the selected WebTransport subprotocol;
+    /// for raw QUIC it is the negotiated ALPN. Returns `None` if neither was
+    /// negotiated or the ALPN is not valid UTF-8.
     fn protocol(&self) -> Option<&str> {
         None
     }
@@ -136,13 +178,29 @@ pub trait Session: Clone + MaybeSend + MaybeSync + 'static {
 /// QUIC streams have flow control, which means the send rate is limited by the peer's receive window.
 /// The stream will be closed with a graceful FIN when dropped.
 pub trait SendStream: MaybeSend {
+    /// Failure reported by a send operation.
     type Error: Error;
 
-    /// Write some of the buffer to the stream.
+    /// Write some of the buffer to the stream, returning how many bytes were
+    /// written. See [`write_buf`](Self::write_buf) for the cancel-safety contract,
+    /// which this shares.
     fn write(&mut self, buf: &[u8])
         -> impl Future<Output = Result<usize, Self::Error>> + MaybeSend;
 
-    /// Write the given buffer to the stream, advancing the internal position.
+    /// Write some of the given buffer to the stream, advancing it by the number of
+    /// bytes written. This may be less than the whole buffer, so callers loop (or
+    /// use [`write_all`](Self::write_all)).
+    ///
+    /// # Cancel safety
+    ///
+    /// Implementations must be cancel safe: if the returned future is dropped
+    /// before it resolves, `buf` must not have been advanced past the bytes the
+    /// implementation accepted for sending. (Whether they reach the peer is a
+    /// separate matter — a reset or a dead connection can still discard accepted
+    /// bytes.) Callers race writes against other work, so a byte taken from `buf`
+    /// but never accepted becomes a silent hole in the stream, which the peer
+    /// decodes as a truncated or garbage frame. Wait for send capacity *before*
+    /// consuming from `buf`, never after.
     fn write_buf<B: Buf + MaybeSend>(
         &mut self,
         buf: &mut B,
@@ -163,7 +221,10 @@ pub trait SendStream: MaybeSend {
         async move {
             // Just so the arg isn't mut
             let mut c = chunk;
-            self.write_buf(&mut c).await?;
+            // `write_all_buf`, not `write_buf`: this method promises the whole chunk,
+            // and a single `write_buf` may accept only part of it. Stopping there
+            // would drop the rest silently, which the peer decodes as truncation.
+            self.write_all_buf(&mut c).await?;
             Ok(())
         }
     }
@@ -197,8 +258,14 @@ pub trait SendStream: MaybeSend {
 
     /// Set the stream's priority.
     ///
-    /// Streams with lower values will be sent first, but are not guaranteed to arrive first.
-    fn set_priority(&mut self, order: u8);
+    /// Streams with higher values will be sent first, but are not guaranteed to arrive first.
+    /// This matches the W3C WebTransport `sendOrder` convention (and quinn's scheduler).
+    ///
+    /// The full `i32` range is available so callers can bit-pack a composite ordering
+    /// (for example a track priority in the high bits and a sequence number in the low
+    /// bits) into a single value. Backends that cannot express that many distinct
+    /// levels approximate it, so treat the ordering as best-effort.
+    fn set_priority(&mut self, order: i32);
 
     /// Mark the stream as finished, erroring on any future writes.
     ///
@@ -219,7 +286,7 @@ pub trait SendStream: MaybeSend {
     ///
     /// This includes:
     /// - We sent a RESET_STREAM via [SendStream::reset]
-    /// - We received a STOP_SENDING via [RecvStream::stop]
+    /// - We received a STOP_SENDING via [RecvStream::stop] (returns an error)
     /// - A FIN is acknowledged by the peer via [SendStream::finish]
     ///
     /// Some implementations do not support FIN acknowledgement, in which case this will block until the FIN is sent.
@@ -228,16 +295,45 @@ pub trait SendStream: MaybeSend {
     fn closed(&mut self) -> impl Future<Output = Result<(), Self::Error>> + MaybeSend;
 }
 
+/// Failure to read a complete stream within a byte limit.
+#[derive(Debug)]
+pub enum ReadAllError<E> {
+    /// The stream contained more bytes than allowed.
+    TooLong,
+    /// The transport failed before the end of the stream.
+    Read(E),
+}
+
+impl<E> std::fmt::Display for ReadAllError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLong => f.write_str("stream exceeds the byte limit"),
+            Self::Read(_) => f.write_str("failed to read stream"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for ReadAllError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::TooLong => None,
+            Self::Read(err) => Some(err),
+        }
+    }
+}
+
 /// An incoming stream of bytes from the peer.
 ///
 /// All bytes are flushed in order and the stream is flow controlled.
 /// The stream will be closed with STOP_SENDING code=0 when dropped.
 pub trait RecvStream: MaybeSend {
+    /// Failure reported by a receive operation.
     type Error: Error;
 
-    /// Read the next chunk of data, up to the max size.
+    /// Read some data into the provided slice.
     ///
-    /// This returns a chunk of data instead of copying, which may be more efficient.
+    /// Returns the number of bytes read, or `None` once the peer has finished the
+    /// stream.
     fn read(
         &mut self,
         dst: &mut [u8],
@@ -246,20 +342,30 @@ pub trait RecvStream: MaybeSend {
     /// Read some data into the provided buffer.
     ///
     /// The number of bytes read is returned, or None if the stream is closed.
-    /// The buffer will be advanced by the number of bytes read.
+    /// The buffer will be advanced by the number of bytes read. In the default
+    /// implementation, a destination with no room returns `Some(0)` without
+    /// reading the stream.
+    ///
+    /// The default initializes at most 8 KiB of spare capacity before passing it
+    /// to [`read`](Self::read).
+    /// Override this when the transport can copy owned bytes directly into `buf`.
     fn read_buf<B: BufMut + MaybeSend>(
         &mut self,
         buf: &mut B,
     ) -> impl Future<Output = Result<Option<usize>, Self::Error>> + MaybeSend {
         async move {
-            let dst = unsafe {
-                std::mem::transmute::<&mut bytes::buf::UninitSlice, &mut [u8]>(buf.chunk_mut())
-            };
+            let dst = buf.chunk_mut();
+            if dst.len() == 0 {
+                return Ok(Some(0));
+            }
+            let dst = util::initialize(dst);
             let size = match self.read(dst).await? {
-                Some(size) if size > 0 => size,
-                _ => return Ok(None),
+                Some(size) => size,
+                None => return Ok(None),
             };
 
+            assert!(size <= dst.len(), "read exceeded the destination length");
+            // SAFETY: The whole destination was initialized and size is in bounds.
             unsafe { buf.advance_mut(size) };
 
             Ok(Some(size))
@@ -269,16 +375,23 @@ pub trait RecvStream: MaybeSend {
     /// Read the next chunk of data, up to the max size.
     ///
     /// This returns a chunk of data instead of copying, which may be more efficient.
+    /// The default returns an empty chunk without reading for a zero `max`.
     fn read_chunk(
         &mut self,
         max: usize,
     ) -> impl Future<Output = Result<Option<Bytes>, Self::Error>> + MaybeSend {
         async move {
-            // Don't allocate too much. Write your own if you want to increase this buffer.
-            let mut buf = BytesMut::with_capacity(max.min(8 * 1024));
+            if max == 0 {
+                return Ok(Some(Bytes::new()));
+            }
 
-            // TODO Test this, I think it will work?
-            Ok(self.read_buf(&mut buf).await?.map(|_| buf.freeze()))
+            // Don't allocate too much. Write your own if you want to increase this buffer.
+            let capacity = max.min(util::READ_CAPACITY);
+            let mut buf = BytesMut::with_capacity(capacity);
+
+            // Allocations may exceed the requested capacity. Bound the read to max.
+            let size = self.read_buf(&mut (&mut buf).limit(capacity)).await?;
+            Ok(size.map(|_| buf.freeze()))
         }
     }
 
@@ -291,17 +404,32 @@ pub trait RecvStream: MaybeSend {
     /// Block until the stream has been closed by either side.
     ///
     /// This includes:
-    /// - We received a RESET_STREAM via [SendStream::reset]
+    /// - We received a RESET_STREAM via [SendStream::reset] (returns an error)
     /// - We sent a STOP_SENDING via [RecvStream::stop]
     /// - We received a FIN via [SendStream::finish] and read all data.
     fn closed(&mut self) -> impl Future<Output = Result<(), Self::Error>> + MaybeSend;
 
-    /// A helper to keep reading until the stream is closed.
-    fn read_all(&mut self) -> impl Future<Output = Result<Bytes, Self::Error>> + MaybeSend {
+    /// Read through FIN, consuming one extra byte on overflow to report [ReadAllError::TooLong].
+    fn read_all(
+        &mut self,
+        max: usize,
+    ) -> impl Future<Output = Result<Bytes, ReadAllError<Self::Error>>> + MaybeSend {
         async move {
-            let mut buf = BytesMut::new();
-            self.read_all_buf(&mut buf).await?;
-            Ok(buf.freeze())
+            let mut buf = BytesMut::new().limit(max);
+            while buf.has_remaining_mut() {
+                let read = self.read_buf(&mut buf).await.map_err(ReadAllError::Read)?;
+                if read.is_none() {
+                    return Ok(buf.into_inner().freeze());
+                }
+            }
+
+            // Only FIN proves an exact fit. An empty read is neither FIN nor overflow.
+            while let Some(n) = self.read(&mut [0]).await.map_err(ReadAllError::Read)? {
+                if n > 0 {
+                    return Err(ReadAllError::TooLong);
+                }
+            }
+            Ok(buf.into_inner().freeze())
         }
     }
 

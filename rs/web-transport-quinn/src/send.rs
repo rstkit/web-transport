@@ -1,13 +1,18 @@
+use crate::error::CloseReason;
 use std::{
+    future::Future,
     io,
     pin::Pin,
-    sync::{Arc, OnceLock},
-    task::{Context, Poll},
+    sync::Arc,
+    task::{ready, Context, Poll},
 };
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 
-use crate::{ClosedStream, SessionError, WriteError};
+use crate::{
+    error::{decode_stream_code, encode_stream_code},
+    ClosedStream, StoppedError, WriteError,
+};
 
 /// A stream that can be used to send bytes. See [`quinn::SendStream`].
 ///
@@ -16,17 +21,35 @@ use crate::{ClosedStream, SessionError, WriteError};
 #[derive(Debug)]
 pub struct SendStream {
     stream: quinn::SendStream,
-    error: Arc<OnceLock<SessionError>>,
+    error: Arc<CloseReason>,
+
+    // Raw QUIC carries stream codes as is; HTTP/3 maps them into its own code space.
+    raw: bool,
+
+    // Retains the `stopped()` future across `poll_closed` calls.
+    closed: crate::op::Op<Result<(), WriteError>>,
 }
 
 impl SendStream {
-    pub(crate) fn new(stream: quinn::SendStream, error: Arc<OnceLock<SessionError>>) -> Self {
-        Self { stream, error }
+    pub(crate) fn new(stream: quinn::SendStream, error: Arc<CloseReason>, raw: bool) -> Self {
+        Self {
+            stream,
+            error,
+            raw,
+            closed: Default::default(),
+        }
     }
 
-    /// Replace connection-level errors with the stored session error if available.
-    fn map_error(&self, e: impl Into<WriteError>) -> WriteError {
-        let e = e.into();
+    /// Decode the peer's stop code, and replace connection-level errors with the stored
+    /// session error if available.
+    fn map_error(&self, e: quinn::WriteError) -> WriteError {
+        let e = match e {
+            quinn::WriteError::Stopped(code) => match decode_stream_code(code, self.raw) {
+                Some(code) => WriteError::Stopped(code),
+                None => WriteError::InvalidStopped(code),
+            },
+            e => e.into(),
+        };
         if let Some(err) = self.error.get() {
             if matches!(
                 &e,
@@ -35,29 +58,43 @@ impl SendStream {
                 return WriteError::SessionError(err.clone());
             }
         }
-        e
+        match e {
+            WriteError::SessionError(err) => WriteError::SessionError(self.error.map(err)),
+            err => err,
+        }
     }
 
     /// Abruptly reset the stream with the provided error code. See [`quinn::SendStream::reset`].
     /// This is a u32 with WebTransport because we share the error space with HTTP/3.
+    /// A raw QUIC session sends the code as is.
     pub fn reset(&mut self, code: u32) -> Result<(), ClosedStream> {
-        let code = web_transport_proto::error_to_http3(code);
-        let code = quinn::VarInt::try_from(code).unwrap();
+        let code = encode_stream_code(code, self.raw);
         self.stream.reset(code).map_err(Into::into)
     }
 
-    /// Wait until the stream has been stopped and return the error code. See [`quinn::SendStream::stopped`].
+    /// Return the peer's stop code, or `None` when the stream finishes without a stop.
     ///
-    /// Unlike Quinn, this returns None if the code is not a valid WebTransport error code.
-    /// Also unlike Quinn, this returns a SessionError, not a StoppedError, because 0-RTT is not supported.
-    pub async fn stopped(&self) -> Result<Option<u32>, SessionError> {
-        match self.stream.stopped().await {
-            Ok(Some(code)) => Ok(web_transport_proto::error_from_http3(code.into_inner())),
-            Ok(None) => Ok(None),
-            Err(quinn::StoppedError::ConnectionLost(conn_err)) => {
-                Err(self.error.get().cloned().unwrap_or_else(|| conn_err.into()))
+    /// An undecodable code returns [`StoppedError::InvalidCode`].
+    ///
+    /// Like Quinn, the future does not borrow the stream, so it can be awaited while writing.
+    pub fn stopped(
+        &self,
+    ) -> impl Future<Output = Result<Option<u32>, StoppedError>> + Send + Sync + 'static {
+        let stopped = self.stream.stopped();
+        let error = self.error.clone();
+        let raw = self.raw;
+
+        async move {
+            match stopped.await {
+                Ok(Some(code)) => decode_stream_code(code, raw)
+                    .map(Some)
+                    .ok_or(StoppedError::InvalidCode(code)),
+                Ok(None) => Ok(None),
+                Err(quinn::StoppedError::ConnectionLost(conn_err)) => {
+                    Err(error.map(conn_err).into())
+                }
+                Err(quinn::StoppedError::ZeroRttRejected) => unreachable!("0-RTT not supported"),
             }
-            Err(quinn::StoppedError::ZeroRttRejected) => unreachable!("0-RTT not supported"),
         }
     }
 
@@ -108,10 +145,12 @@ impl SendStream {
         self.stream.finish().map_err(Into::into)
     }
 
+    /// Set the send priority. Higher values are scheduled first.
     pub fn set_priority(&self, order: i32) -> Result<(), ClosedStream> {
         self.stream.set_priority(order).map_err(Into::into)
     }
 
+    /// Return the current send priority of this stream.
     pub fn priority(&self) -> Result<i32, ClosedStream> {
         self.stream.priority().map_err(Into::into)
     }
@@ -150,8 +189,8 @@ impl tokio::io::AsyncWrite for SendStream {
 impl web_transport_trait::SendStream for SendStream {
     type Error = WriteError;
 
-    fn set_priority(&mut self, order: u8) {
-        Self::set_priority(self, order.into()).ok();
+    fn set_priority(&mut self, order: i32) {
+        Self::set_priority(self, order).ok();
     }
 
     fn reset(&mut self, code: u32) {
@@ -166,23 +205,69 @@ impl web_transport_trait::SendStream for SendStream {
         Self::write(self, buf).await
     }
 
-    async fn write_buf<B: Buf + Send>(&mut self, buf: &mut B) -> Result<usize, Self::Error> {
-        // This can avoid making a copy when Buf is Bytes, as Quinn will allocate anyway.
-        let size = buf.chunk().len();
-        let chunk = buf.copy_to_bytes(size);
-        self.write_chunk(chunk).await?;
-        Ok(size)
-    }
+    // `write_buf` is deliberately left to the trait's default, which writes out of
+    // `buf.chunk()` and advances only by what Quinn accepted. Overriding it to
+    // `copy_to_bytes` up front and then await the zero-copy `write_chunk` would be
+    // faster but loses data: `write_chunk` is not cancel safe, so a caller that
+    // drops the future (moq re-prioritizes a stream mid-write) strands the chunk —
+    // gone from `buf` but never sent, a silent hole in the stream.
 
     async fn write_chunk(&mut self, chunk: Bytes) -> Result<(), Self::Error> {
+        // Sound to keep zero-copy here: the caller hands over ownership, so there is
+        // no buffer position to get out of sync with a cancelled write.
         self.write_chunk(chunk).await
     }
 
     async fn closed(&mut self) -> Result<(), Self::Error> {
-        // NOTE: This used to require &mut in an older version of Quinn.
-        match self.stopped().await? {
-            Some(code) => Err(WriteError::Stopped(code)),
-            None => Ok(()),
+        std::future::poll_fn(|cx| web_transport_trait::poll::SendStream::poll_closed(self, cx))
+            .await
+    }
+}
+
+impl web_transport_trait::poll::SendStream for SendStream {
+    type Error = WriteError;
+
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {
+        let size = ready!(quinn::SendStream::poll_write(
+            Pin::new(&mut self.stream),
+            cx,
+            buf
+        ))
+        .map_err(|e| self.map_error(e))?;
+        Poll::Ready(Ok(size))
+    }
+
+    // `poll_write_buf` is deliberately left to the trait's default, which writes out
+    // of `buf.chunk()` and advances only by what Quinn accepted. Overriding it to
+    // `copy_to_bytes` up front and then write the zero-copy `write_chunk` would be
+    // faster but loses data: the chunk would be gone from `buf` before Quinn
+    // accepted it, a silent hole in the stream if the write does not complete.
+
+    fn set_priority(&mut self, order: i32) {
+        Self::set_priority(self, order).ok();
+    }
+
+    fn reset(&mut self, code: u32) {
+        Self::reset(self, code).ok();
+    }
+
+    fn finish(&mut self) -> Result<(), Self::Error> {
+        Self::finish(self).map_err(|_| WriteError::ClosedStream)
+    }
+
+    fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // `stopped()` registers with the connection's notifier on its first poll, so
+        // the future has to be retained — rebuilding it every poll would drop that
+        // registration and we would never be woken.
+        if let Some(result) = self.closed.poll_pending(cx) {
+            return result;
         }
+        let stopped = self.stopped();
+        self.closed.poll(cx, move || async move {
+            match stopped.await? {
+                Some(code) => Err(WriteError::Stopped(code)),
+                None => Ok(()),
+            }
+        })
     }
 }

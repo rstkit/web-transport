@@ -8,24 +8,27 @@ use web_transport_proto::{ConnectRequest, ConnectResponse, VarInt};
 #[derive(Clone)]
 #[stack_error(derive, from_sources)]
 pub enum ConnectError {
-    #[error("quic stream was closed early")]
-    UnexpectedEnd,
-
+    /// The CONNECT message could not be encoded or decoded.
     #[error("protocol error")]
     ProtoError(#[error(source, from, std_err)] web_transport_proto::ConnectError),
 
+    /// The underlying QUIC connection failed.
     #[error("connection error")]
     ConnectionError(#[error(source, from, std_err)] endpoint::ConnectionError),
 
+    /// Reading the CONNECT stream failed.
     #[error("read error")]
     ReadError(#[error(source, from, std_err)] endpoint::ReadError),
 
+    /// Writing to the CONNECT stream failed.
     #[error("write error")]
     WriteError(#[error(source, from, std_err)] endpoint::WriteError),
 
-    #[error("http error status: {_0}")]
-    ErrorStatus(http::StatusCode),
+    #[error("http error status: {}", _0.status)]
+    /// The peer rejected the session; includes its status, protocol and headers.
+    ErrorStatus(Box<ConnectResponse>),
 
+    /// The selected application protocol was not offered by the client.
     #[error("server returned protocol not in request: {_0}")]
     ProtocolMismatch(String),
 }
@@ -36,10 +39,8 @@ pub struct Connecting {
     // The request that was sent by the client.
     request: ConnectRequest,
 
-    // A reference to the send/recv stream, so we don't close it until dropped.
+    // The CONNECT stream, kept open for the session's lifetime.
     send: SendStream,
-
-    #[allow(dead_code)]
     recv: RecvStream,
 }
 
@@ -86,10 +87,28 @@ impl Connecting {
         })
     }
 
-    /// Rejects the CONNECT request with the given status code.
-    pub async fn reject(self, status: http::StatusCode) -> Result<(), ConnectError> {
-        let mut connect = self.respond(status).await?;
-        connect.send.finish().ok();
+    /// Reject the CONNECT request with a status code or a response containing headers.
+    ///
+    /// Waits for delivery or peer termination, subject to the QUIC idle timeout.
+    /// Cancel the future to impose an application deadline.
+    pub async fn reject(self, response: impl Into<ConnectResponse>) -> Result<(), ConnectError> {
+        let mut connect = self.respond(response).await?;
+        connect
+            .send
+            .finish()
+            .map_err(|_| endpoint::WriteError::ClosedStream)?;
+        // Keep the final connection handle alive until the response is acknowledged
+        // or the peer stops reading, instead of closing with queued response bytes.
+        match connect.send.stopped().await {
+            Ok(_) => (),
+            // A client may close immediately after reading the rejection, before
+            // its delayed ACK. Peer termination needs no further response bytes.
+            Err(endpoint::StoppedError::ConnectionLost(
+                endpoint::ConnectionError::ApplicationClosed(_)
+                | endpoint::ConnectionError::ConnectionClosed(_),
+            )) => (),
+            Err(err) => return Err(endpoint::WriteError::from(err).into()),
+        }
         Ok(())
     }
 }
@@ -138,7 +157,7 @@ impl Connected {
 
         // Throw an error if we didn't get a 200 OK.
         if response.status != http::StatusCode::OK {
-            return Err(ConnectError::ErrorStatus(response.status));
+            return Err(ConnectError::ErrorStatus(Box::new(response)));
         }
 
         // Validate that the server's protocol was in our request.
@@ -164,26 +183,22 @@ impl Connected {
         VarInt::try_from(stream_id.into_inner()).unwrap()
     }
 
-    // Keep reading from the control stream until it's closed.
-    pub(crate) async fn run_closed(&mut self) -> (u32, String) {
+    // Read capsules from the CONNECT stream until it ends, returning the peer's
+    // CloseWebTransportSession code and reason, or None if the stream ended without one.
+    pub(crate) async fn run_closed(
+        &mut self,
+    ) -> Result<Option<(u32, String)>, web_transport_proto::CapsuleError> {
+        let mut reader = web_transport_proto::Http3CapsuleReader::new(&mut self.recv);
         loop {
-            match web_transport_proto::Capsule::read(&mut self.recv).await {
-                Ok(Some(web_transport_proto::Capsule::CloseWebTransportSession {
-                    code,
-                    reason,
-                })) => {
-                    return (code, reason);
+            match reader.read().await? {
+                Some(web_transport_proto::Capsule::CloseWebTransportSession { code, reason }) => {
+                    return Ok(Some((code, reason)));
                 }
-                Ok(Some(web_transport_proto::Capsule::Grease { .. })) => {}
-                Ok(Some(web_transport_proto::Capsule::Unknown { typ, payload })) => {
+                Some(web_transport_proto::Capsule::Grease { .. }) => {}
+                Some(web_transport_proto::Capsule::Unknown { typ, payload }) => {
                     tracing::warn!(%typ, size = payload.len(), "unknown capsule");
                 }
-                Ok(None) => {
-                    return (0, "stream closed".to_string());
-                }
-                Err(_) => {
-                    return (1, "capsule error".to_string());
-                }
+                None => return Ok(None),
             }
         }
     }

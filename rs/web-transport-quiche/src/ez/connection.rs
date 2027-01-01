@@ -1,13 +1,15 @@
 use bytes::Bytes;
+use kio::{Waiter, WaiterList};
+use rustls_pki_types::CertificateDer;
 use std::sync::Arc;
+use std::time::Duration;
 use std::{
-    future::poll_fn,
     ops::Deref,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Mutex,
     },
-    task::{Poll, Waker},
+    task::{ready, Poll},
 };
 use thiserror::Error;
 use tokio_quiche::quiche;
@@ -16,15 +18,73 @@ use crate::ez::DriverState;
 
 use super::{Lock, RecvStream, SendStream};
 
+/// A point-in-time snapshot of QUIC connection statistics.
+///
+/// The driver refreshes this each event loop iteration once the connection is
+/// established, so reads are cheap and lock-free of quiche internals.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConnectionStats {
+    /// Total bytes sent, including retransmissions and overhead.
+    pub bytes_sent: u64,
+    /// Total bytes received, including duplicates and overhead.
+    pub bytes_received: u64,
+    /// Total bytes detected as lost.
+    pub bytes_lost: u64,
+    /// Total QUIC packets sent.
+    pub packets_sent: u64,
+    /// Total QUIC packets received.
+    pub packets_received: u64,
+    /// Total QUIC packets detected as lost.
+    pub packets_lost: u64,
+    /// Smoothed round-trip time for the active path, if one is established.
+    pub rtt: Option<Duration>,
+    /// Estimated available send bandwidth in bits per second, if a path exists.
+    ///
+    /// Uses Quiche 0.30's [`PathStats::delivery_rate`](quiche::PathStats::delivery_rate).
+    /// BBR2 reports its filtered bandwidth estimate, capped by its congestion
+    /// bound. CUBIC (the default) and Reno report the most recent accepted rate
+    /// sample: a lower app-limited sample cannot replace the previous rate,
+    /// but there is no windowed maximum or expiry for stale estimates.
+    ///
+    /// This is not a guarantee of link capacity or application throughput.
+    /// Estimates can remain stale while the sender is app-limited. `Some(0)`
+    /// is possible before a usable sample; `None` means no path statistics have
+    /// been sampled yet.
+    pub send_rate: Option<u64>,
+}
+
+impl ConnectionStats {
+    /// Snapshot the current stats from a live quiche connection.
+    pub(super) fn from_quiche(conn: &tokio_quiche::quic::QuicheConnection) -> Self {
+        let stats = conn.stats();
+        // The first (active) path carries RTT and the delivery-rate estimate.
+        let path = conn.path_stats().next();
+        Self {
+            bytes_sent: stats.sent_bytes,
+            bytes_received: stats.recv_bytes,
+            bytes_lost: stats.lost_bytes,
+            packets_sent: stats.sent as u64,
+            packets_received: stats.recv as u64,
+            packets_lost: stats.lost as u64,
+            rtt: path.as_ref().map(|p| p.rtt),
+            // Quiche reports bytes/sec; the trait wants bits/sec.
+            send_rate: path.as_ref().map(|p| p.delivery_rate.saturating_mul(8)),
+        }
+    }
+}
+
 /// An errors returned by [Connection].
 #[derive(Clone, Error, Debug)]
 pub enum ConnectionError {
-    #[error("quiche error: {0}")]
+    /// The QUIC implementation reported a connection error.
+    #[error("quiche error")]
     Quiche(#[from] quiche::Error),
 
+    /// The peer closed the QUIC connection with this code and reason.
     #[error("remote CONNECTION_CLOSE: code={0} reason={1}")]
     Remote(u64, String),
 
+    /// The local endpoint closed the QUIC connection with this code and reason.
     #[error("local CONNECTION_CLOSE: code={0} reason={1}")]
     Local(u64, String),
 
@@ -40,7 +100,13 @@ pub enum ConnectionError {
 #[derive(Default)]
 struct ConnectionClosedState {
     err: Option<ConnectionError>,
-    wakers: Vec<Waker>,
+
+    /// Everyone waiting to hear that the connection went away.
+    ///
+    /// Every blocked read, write, accept and handshake parks here, so this is the list
+    /// that most needs weak registrations: a caller that gives up releases its slot
+    /// instead of leaving a waker parked for the life of the connection.
+    waiters: WaiterList,
 }
 
 #[derive(Clone, Default)]
@@ -49,24 +115,25 @@ pub(super) struct ConnectionClosed {
 }
 
 impl ConnectionClosed {
-    pub fn abort(&self, err: ConnectionError) -> Vec<Waker> {
+    #[must_use = "wake the waiters"]
+    pub fn abort(&self, err: ConnectionError) -> WaiterList {
         let mut state = self.state.lock().unwrap();
         if state.err.is_some() {
-            return Vec::new();
+            return WaiterList::new();
         }
 
         state.err = Some(err);
-        std::mem::take(&mut state.wakers)
+        state.waiters.take()
     }
 
     // Blocks until the connection is closed and drained.
-    pub fn poll(&self, waker: &Waker) -> Poll<ConnectionError> {
+    pub fn poll(&self, waiter: &Waiter) -> Poll<ConnectionError> {
         let mut state = self.state.lock().unwrap();
         if state.err.is_some() {
             return Poll::Ready(state.err.clone().unwrap());
         }
 
-        state.wakers.push(waker.clone());
+        waiter.register(&mut state.waiters);
 
         Poll::Pending
     }
@@ -87,15 +154,20 @@ impl ConnectionClose {
     }
 
     pub fn close(&self, err: ConnectionError) {
-        let wakers = self.driver.lock().close(err);
+        // Wake outside the lock, as everywhere else in this module.
+        let mut waiters = self.driver.lock().close(err);
+        waiters.wake();
+    }
 
-        for waker in wakers {
-            waker.wake();
-        }
+    /// Only the test below still needs this: accept and datagram reads used to race
+    /// it in a `select!`, and now poll the driver's own error state directly.
+    #[cfg(test)]
+    pub async fn error(&self) -> ConnectionError {
+        kio::wait(|waiter| self.driver.lock().error(waiter)).await
     }
 
     pub async fn wait(&self) -> ConnectionError {
-        poll_fn(|cx| self.driver.lock().closed(cx.waker())).await
+        kio::wait(|waiter| self.driver.lock().closed(waiter)).await
     }
 
     pub fn is_closed(&self) -> bool {
@@ -111,20 +183,26 @@ impl Drop for ConnectionClose {
 
 /// A QUIC connection that can create and accept streams.
 ///
-/// This is a handle to an established QUIC connection. It can be cloned to create
-/// multiple handles to the same connection. The connection will be closed when all
-/// handles are dropped.
+/// This is a handle to an *established* connection: it's only reachable through
+/// [Incoming::accept](super::Incoming::accept) or
+/// [Connecting::established](super::Connecting::established), both of which wait for
+/// the TLS handshake. So anything the handshake settles — [alpn](Connection::alpn),
+/// [server_name](Connection::server_name), [peer_certificates](Connection::peer_certificates) —
+/// is already known here, and a `None` means the value is genuinely absent rather
+/// than not yet available.
+///
+/// It can be cloned to create multiple handles to the same connection. The
+/// connection will be closed when all handles are dropped.
 #[derive(Clone)]
 pub struct Connection {
     inner: Arc<tokio_quiche::QuicConnection>,
 
-    // Unbounded
-    accept_bi: flume::Receiver<(SendStream, RecvStream)>,
-    accept_uni: flume::Receiver<RecvStream>,
-
-    // Datagram plumbing. Both channels are bounded; drops on full are silent
-    // and consistent with the unreliable QUIC datagram contract.
-    dgram_in: flume::Receiver<Bytes>,
+    // Accepted streams and inbound datagrams are queued in `DriverState`, not in a
+    // channel, so they can be polled: a channel's receive future owns its waker
+    // registration and drops it with the future.
+    //
+    // Outbound datagrams stay a channel — bounded, and dropping on full is
+    // consistent with the unreliable QUIC datagram contract.
     dgram_out: flume::Sender<Bytes>,
     dgram_max: Arc<AtomicUsize>,
 
@@ -138,9 +216,6 @@ impl Connection {
     pub(super) fn new(
         conn: tokio_quiche::QuicConnection,
         driver: Lock<DriverState>,
-        accept_bi: flume::Receiver<(SendStream, RecvStream)>,
-        accept_uni: flume::Receiver<RecvStream>,
-        dgram_in: flume::Receiver<Bytes>,
         dgram_out: flume::Sender<Bytes>,
         dgram_max: Arc<AtomicUsize>,
     ) -> Self {
@@ -148,9 +223,6 @@ impl Connection {
 
         Self {
             inner: Arc::new(conn),
-            accept_bi,
-            accept_uni,
-            dgram_in,
             dgram_out,
             dgram_max,
             driver,
@@ -160,25 +232,39 @@ impl Connection {
 
     /// Accept a bidirectional stream created by the remote peer.
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream), ConnectionError> {
-        tokio::select! {
-            Ok(res) = self.accept_bi.recv_async() => Ok(res),
-            res = self.closed() => Err(res),
-        }
+        kio::wait(|waiter| self.poll_accept_bi(waiter)).await
+    }
+
+    /// Poll for a bidirectional stream created by the remote peer.
+    pub fn poll_accept_bi(
+        &self,
+        waiter: &Waiter,
+    ) -> Poll<Result<(SendStream, RecvStream), ConnectionError>> {
+        let (id, send, recv) = ready!(self.driver.lock().poll_accept_bi(waiter))?;
+
+        Poll::Ready(Ok((
+            SendStream::new(id, send, self.driver.clone()),
+            RecvStream::new(id, recv, self.driver.clone()),
+        )))
     }
 
     /// Accept a unidirectional stream created by the remote peer.
     pub async fn accept_uni(&self) -> Result<RecvStream, ConnectionError> {
-        tokio::select! {
-            Ok(res) = self.accept_uni.recv_async() => Ok(res),
-            res = self.closed() => Err(res),
-        }
+        kio::wait(|waiter| self.poll_accept_uni(waiter)).await
+    }
+
+    /// Poll for a unidirectional stream created by the remote peer.
+    pub fn poll_accept_uni(&self, waiter: &Waiter) -> Poll<Result<RecvStream, ConnectionError>> {
+        let (id, recv) = ready!(self.driver.lock().poll_accept_uni(waiter))?;
+        Poll::Ready(Ok(RecvStream::new(id, recv, self.driver.clone())))
     }
 
     /// Open a new bidirectional stream.
     ///
     /// May block while there are too many concurrent streams.
     pub async fn open_bi(&self) -> Result<(SendStream, RecvStream), ConnectionError> {
-        let (wakeup, id, send, recv) = poll_fn(|cx| self.driver.lock().open_bi(cx.waker())).await?;
+        let (wakeup, id, send, recv) =
+            kio::wait(|waiter| self.driver.lock().open_bi(waiter)).await?;
         if let Some(wakeup) = wakeup {
             wakeup.wake();
         }
@@ -193,7 +279,7 @@ impl Connection {
     ///
     /// May block while there are too many concurrent streams.
     pub async fn open_uni(&self) -> Result<SendStream, ConnectionError> {
-        let (wakeup, id, send) = poll_fn(|cx| self.driver.lock().open_uni(cx.waker())).await?;
+        let (wakeup, id, send) = kio::wait(|waiter| self.driver.lock().open_uni(waiter)).await?;
         if let Some(wakeup) = wakeup {
             wakeup.wake();
         }
@@ -202,18 +288,47 @@ impl Connection {
         Ok(send)
     }
 
+    /// Poll to open a new unidirectional stream.
+    pub fn poll_open_uni(&self, waiter: &Waiter) -> Poll<Result<SendStream, ConnectionError>> {
+        let (wakeup, id, send) = ready!(self.driver.lock().open_uni(waiter))?;
+        if let Some(wakeup) = wakeup {
+            wakeup.wake();
+        }
+
+        Poll::Ready(Ok(SendStream::new(id, send, self.driver.clone())))
+    }
+
+    /// Poll to open a new bidirectional stream.
+    pub fn poll_open_bi(
+        &self,
+        waiter: &Waiter,
+    ) -> Poll<Result<(SendStream, RecvStream), ConnectionError>> {
+        let (wakeup, id, send, recv) = ready!(self.driver.lock().open_bi(waiter))?;
+        if let Some(wakeup) = wakeup {
+            wakeup.wake();
+        }
+
+        Poll::Ready(Ok((
+            SendStream::new(id, send, self.driver.clone()),
+            RecvStream::new(id, recv, self.driver.clone()),
+        )))
+    }
+
+    /// Poll until the connection is closed and drained.
+    pub fn poll_closed(&self, waiter: &Waiter) -> Poll<ConnectionError> {
+        self.driver.lock().closed(waiter)
+    }
+
     /// Receive the next application datagram from the remote peer.
     ///
     /// Waits until a datagram arrives or the connection is closed.
     pub async fn read_datagram(&self) -> Result<Bytes, ConnectionError> {
-        tokio::select! {
-            res = self.dgram_in.recv_async() => match res {
-                Ok(bytes) => Ok(bytes),
-                // Sender dropped — the driver closed; surface the close reason.
-                Err(_) => Err(self.closed().await),
-            },
-            err = self.closed() => Err(err),
-        }
+        kio::wait(|waiter| self.poll_read_datagram(waiter)).await
+    }
+
+    /// Poll for the next application datagram from the remote peer.
+    pub fn poll_read_datagram(&self, waiter: &Waiter) -> Poll<Result<Bytes, ConnectionError>> {
+        self.driver.lock().poll_dgram_in(waiter)
     }
 
     /// Queue an application datagram for the driver to send.
@@ -244,8 +359,7 @@ impl Connection {
 
     /// Maximum size of a datagram that can be sent right now.
     ///
-    /// Returns `None` before the handshake completes or when datagrams are
-    /// disabled in the peer's transport parameters.
+    /// Returns `None` when datagrams are disabled in the peer's transport parameters.
     pub fn max_datagram_size(&self) -> Option<usize> {
         let v = self.dgram_max.load(Ordering::Relaxed);
         if v == 0 {
@@ -276,14 +390,36 @@ impl Connection {
         self.close.is_closed()
     }
 
-    /// Returns the negotiated ALPN protocol, if the handshake has completed.
+    /// Returns the negotiated ALPN protocol, or `None` if the peers negotiated none.
     pub fn alpn(&self) -> Option<Vec<u8>> {
         self.driver.lock().alpn().map(|a| a.to_vec())
     }
 
-    /// Returns the SNI server name from the TLS ClientHello, if the handshake has completed.
+    /// Returns the TLS server name, or `None` if the client sent no SNI.
+    ///
+    /// On a server this is the name the client asked for; on a client it's the name
+    /// it sent, which is the dial host unless [ClientBuilder::with_server_name](super::ClientBuilder::with_server_name)
+    /// overrode it.
     pub fn server_name(&self) -> Option<String> {
         self.driver.lock().server_name().map(|s| s.to_string())
+    }
+
+    /// Returns the peer's certificate chain, leaf first.
+    ///
+    /// The chain has already been verified according to the endpoint's
+    /// configuration: [ClientAuth](super::ClientAuth) on a server, or the
+    /// verification mode chosen on [ClientBuilder](super::ClientBuilder).
+    ///
+    /// A server returns `None` unless it requested a client certificate *and* the
+    /// client presented one, so this doubles as the "was this peer authenticated"
+    /// check under [ClientAuth::Optional](super::ClientAuth::Optional).
+    pub fn peer_certificates(&self) -> Option<Vec<CertificateDer<'static>>> {
+        self.driver.lock().peer_certificates().map(|c| c.to_vec())
+    }
+
+    /// Returns the most recent connection statistics snapshot.
+    pub fn stats(&self) -> ConnectionStats {
+        self.driver.lock().stats()
     }
 }
 
@@ -292,5 +428,25 @@ impl Deref for Connection {
 
     fn deref(&self) -> &Self::Target {
         &self.inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::FutureExt;
+
+    use super::*;
+
+    #[test]
+    fn local_close_is_an_error_before_driver_is_closed() {
+        let close = ConnectionClose::new(Lock::new(DriverState::new(false)));
+
+        close.close(ConnectionError::Local(42, "done".to_string()));
+
+        assert!(matches!(
+            close.error().now_or_never(),
+            Some(ConnectionError::Local(42, reason)) if reason == "done"
+        ));
+        assert!(close.wait().now_or_never().is_none());
     }
 }

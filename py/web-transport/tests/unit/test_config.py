@@ -41,7 +41,7 @@ def test_server_invalid_certificate(self_signed_cert):
 def test_client_invalid_congestion_control():
     """Client(congestion_control="invalid") -> ValueError."""
     with pytest.raises(ValueError):
-        web_transport.Client(congestion_control="invalid")  # type: ignore[invalid-argument-type]
+        web_transport.Client(congestion_control="invalid")
 
 
 def test_server_invalid_congestion_control(self_signed_cert):
@@ -51,7 +51,7 @@ def test_server_invalid_congestion_control(self_signed_cert):
         web_transport.Server(
             certificate_chain=[cert],
             private_key=key,
-            congestion_control="invalid",  # type: ignore[invalid-argument-type]
+            congestion_control="invalid",
         )
 
 
@@ -65,6 +65,32 @@ def test_invalid_keep_alive_interval():
     """keep_alive_interval=-1.0 -> ValueError."""
     with pytest.raises(ValueError):
         web_transport.Client(keep_alive_interval=-1.0)
+
+
+@pytest.mark.parametrize("timeout", [-1.0, 0, float("nan"), float("inf")])
+def test_invalid_handshake_timeout(self_signed_cert, timeout):
+    """A handshake_timeout that is not a positive duration -> ValueError."""
+    cert, key = self_signed_cert
+    with pytest.raises(ValueError, match="handshake_timeout"):
+        web_transport.Server(
+            certificate_chain=[cert],
+            private_key=key,
+            bind="[::1]:0",
+            handshake_timeout=timeout,
+        )
+
+
+@pytest.mark.parametrize("timeout", [0.5, None])
+def test_valid_handshake_timeout(self_signed_cert, timeout):
+    """handshake_timeout takes seconds, or None for no limit."""
+    cert, key = self_signed_cert
+    server = web_transport.Server(
+        certificate_chain=[cert],
+        private_key=key,
+        bind="[::1]:0",
+        handshake_timeout=timeout,
+    )
+    server.close()
 
 
 def test_client_close_code_max_valid():

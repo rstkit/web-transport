@@ -1,5 +1,4 @@
 target
-Cargo.lock
 .direnv/
 node_modules
 dist
@@ -14,3 +13,10 @@ __pycache__/
 *.pyd
 *.egg-info/
 .venv/
+
+# Playwright
+playwright-report/
+test-results/
+
+# Agent scratch
+/.tmp/

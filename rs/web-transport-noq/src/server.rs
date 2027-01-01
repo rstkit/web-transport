@@ -1,43 +1,44 @@
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 use std::sync::Arc;
+use std::time::Duration;
 
-use futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+use crate::client::{
+    controller_factory, default_transport_config, transport_config, ControllerFactory,
+};
+use crate::handshakes::{self, Handshakes};
 use crate::{crypto, CongestionControl};
 use crate::{
     proto::{ConnectRequest, ConnectResponse},
     Connecting, ServerError, Session, Settings,
 };
 
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 /// Construct a WebTransport [Server] using sane defaults.
 ///
 /// This is optional; advanced users may use [Server::new] directly.
 pub struct ServerBuilder {
     provider: crypto::Provider,
     addr: std::net::SocketAddr,
-    congestion_controller:
-        Option<Arc<dyn noq::congestion::ControllerFactory + Send + Sync + 'static>>,
+    transport: noq::TransportConfig,
+    congestion_controller: Option<ControllerFactory>,
+    handshake_timeout: Option<Duration>,
 }
 
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 impl Default for ServerBuilder {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 impl ServerBuilder {
     /// Create a server builder with sane defaults.
     pub fn new() -> Self {
         Self {
             provider: crypto::default_provider(),
             addr: "[::]:443".parse().unwrap(),
+            transport: default_transport_config(),
             congestion_controller: None,
+            handshake_timeout: Some(handshakes::DEFAULT_TIMEOUT),
         }
     }
 
@@ -46,17 +47,32 @@ impl ServerBuilder {
         Self { addr, ..self }
     }
 
-    /// Enable the specified congestion controller.
-    pub fn with_congestion_control(mut self, algorithm: CongestionControl) -> Self {
-        self.congestion_controller = match algorithm {
-            CongestionControl::LowLatency => Some(Arc::new(noq::congestion::Bbr3Config::default())),
-            // TODO BBR is also higher throughput in theory.
-            CongestionControl::Throughput => {
-                Some(Arc::new(noq::congestion::CubicConfig::default()))
-            }
-            CongestionControl::Default => None,
-        };
+    /// Use the supplied QUIC transport configuration instead of [`default_transport_config`].
+    ///
+    /// It replaces every default, including the bound on the connection receive window.
+    /// Start from [`default_transport_config`] to keep that bound.
+    ///
+    /// An explicit [`Self::with_congestion_control`] choice overrides only its
+    /// congestion controller, regardless of the order these methods are called.
+    pub fn with_transport_config(mut self, transport: noq::TransportConfig) -> Self {
+        self.transport = transport;
+        self
+    }
 
+    /// Override the transport configuration's congestion controller.
+    ///
+    /// [`CongestionControl::Default`] preserves the supplied configuration's
+    /// controller, or Noq's default when no configuration is supplied.
+    pub fn with_congestion_control(mut self, algorithm: CongestionControl) -> Self {
+        self.congestion_controller = controller_factory(algorithm);
+        self
+    }
+
+    /// Limit how long a client may take to complete its handshake, or `None` for no limit.
+    ///
+    /// Defaults to 30 seconds. See [`Server::with_handshake_timeout`].
+    pub fn with_handshake_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.handshake_timeout = timeout;
         self
     }
 
@@ -67,6 +83,21 @@ impl ServerBuilder {
         chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<Server, ServerError> {
+        let addr = self.addr;
+        let handshake_timeout = self.handshake_timeout;
+        let config = self.config(chain, key)?;
+
+        let server = crate::endpoint(crypto::endpoint_config()?, Some(config), addr)
+            .map_err(|e| ServerError::IoError(e.into()))?;
+
+        Ok(Server::new(server).with_handshake_timeout(handshake_timeout))
+    }
+
+    fn config(
+        self,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<noq::ServerConfig, ServerError> {
         // Standard Noq setup
         let mut config = rustls::ServerConfig::builder_with_provider(self.provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -75,20 +106,22 @@ impl ServerBuilder {
 
         config.alpn_protocols = vec![crate::ALPN.as_bytes().to_vec()]; // this one is important
 
-        let config: noq::crypto::rustls::QuicServerConfig = config.try_into().unwrap();
-        let config = noq::ServerConfig::with_crypto(Arc::new(config));
+        let config = noq::crypto::rustls::QuicServerConfig::try_from(config)
+            .map_err(|_| crypto::ConfigError::NoInitialCipherSuite)?;
+        let mut config = crypto::server_config(Arc::new(config))?;
+        config.transport_config(transport_config(
+            self.transport,
+            self.congestion_controller.as_ref(),
+        ));
 
-        let server =
-            noq::Endpoint::server(config, self.addr).map_err(|e| ServerError::IoError(e.into()))?;
-
-        Ok(Server::new(server))
+        Ok(config)
     }
 }
 
 /// A WebTransport server that accepts new sessions.
 pub struct Server {
     endpoint: noq::Endpoint,
-    accept: FuturesUnordered<BoxFuture<'static, Result<Request, ServerError>>>,
+    handshakes: Handshakes<Result<Request, ServerError>>,
 }
 
 impl core::ops::Deref for Server {
@@ -106,25 +139,46 @@ impl Server {
     pub fn new(endpoint: noq::Endpoint) -> Self {
         Self {
             endpoint,
-            accept: Default::default(),
+            handshakes: Default::default(),
         }
     }
 
+    /// Limit how long a client may take to complete its handshake, or `None` for no limit.
+    ///
+    /// Defaults to 30 seconds. The handshake covers QUIC, the HTTP/3 SETTINGS exchange, and the
+    /// CONNECT request, and the connection is closed when time runs out. Only time spent inside
+    /// [`Self::accept`] counts, so a slow accept loop does not drop healthy clients.
+    pub fn with_handshake_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.handshakes.set_timeout(timeout);
+        self
+    }
+
     /// Accept a new WebTransport session Request from a client.
+    ///
+    /// Clients that fail their handshake, or run out of time for it, are skipped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside of a Tokio runtime.
     pub async fn accept(&mut self) -> Option<Request> {
+        let mut handshakes = self.handshakes.drive();
+
         loop {
             tokio::select! {
-                res = self.endpoint.accept() => {
-                    let conn = res?;
-                    self.accept.push(Box::pin(async move {
-                        let conn = conn.await?;
-                        Request::accept(conn).await
-                    }));
-                }
-                Some(res) = self.accept.next() => {
+                // Handshakes go first: there are only as many as the arrivals already taken,
+                // whereas a steady stream of arrivals would never let them be polled.
+                biased;
+                Some(res) = handshakes.next() => {
                     if let Ok(session) = res {
                         return Some(session)
                     }
+                }
+                res = self.endpoint.accept() => {
+                    let conn = res?;
+                    handshakes.push(async move {
+                        let conn = conn.await?;
+                        Request::accept(conn).await
+                    });
                 }
             }
         }
@@ -155,8 +209,9 @@ impl Request {
         })
     }
 
+    /// Accept the request with 200 OK and no application protocol.
     pub async fn ok(self) -> Result<Session, ServerError> {
-        self.respond(ConnectResponse::OK).await
+        self.respond(ConnectResponse::default()).await
     }
 
     /// Reply to the session with the given response, usually 200 OK.
@@ -171,22 +226,17 @@ impl Request {
         Ok(Session::new(self.conn, self.settings, connect))
     }
 
-    /// Reject the session with the given status code.
-    pub async fn reject(self, status: http::StatusCode) -> Result<(), ServerError> {
-        self.connect.reject(status).await?;
+    /// Reject the session with a status code or a response containing headers.
+    ///
+    /// Waits for delivery or peer termination; cancel to impose an application deadline.
+    pub async fn reject(self, response: impl Into<ConnectResponse>) -> Result<(), ServerError> {
+        self.connect.reject(response).await?;
         Ok(())
     }
 
     /// Returns the underlying QUIC connection.
     pub fn conn(&self) -> &noq::Connection {
         &self.conn
-    }
-
-    /// Returns the CONNECT request that was sent by the client.
-    ///
-    /// DEPRECATED: You can access this via the Deref impl.
-    pub fn connect(&self) -> &ConnectRequest {
-        &self.connect
     }
 }
 
@@ -197,3 +247,6 @@ impl core::ops::Deref for Request {
         &self.connect
     }
 }
+
+#[cfg(test)]
+mod tests;

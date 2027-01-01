@@ -1,5 +1,104 @@
 # Changelog
 
+## [Unreleased]
+
+## [0.10.0](https://github.com/moq-dev/web-transport/compare/web-transport-iroh-v0.9.0...web-transport-iroh-v0.10.0) - 2026-12-25
+
+### Added
+
+- bound server handshakes with a configurable deadline ([#715](https://github.com/moq-dev/web-transport/pull/715))
+- bound the default connection receive window at 10 MB ([#714](https://github.com/moq-dev/web-transport/pull/714))
+
+### Fixed
+
+- tidy HTTP/3 session resource handling and release @moq/web-transport 0.2.1 ([#710](https://github.com/moq-dev/web-transport/pull/710))
+- ship license files in published crates ([#690](https://github.com/moq-dev/web-transport/pull/690))
+- preserve unsent bytes when cancelling Noq and Iroh writes ([#667](https://github.com/moq-dev/web-transport/pull/667))
+- *(streams)* [**breaking**] distinguish peer stops and resets from clean finishes ([#645](https://github.com/moq-dev/web-transport/pull/645))
+
+### Other
+
+- *(release)* stop publishing qmux and fix the changelogs ([#720](https://github.com/moq-dev/web-transport/pull/720))
+- *(iroh)* [**breaking**] select rind TLS provider ([#493](https://github.com/moq-dev/web-transport/pull/493))
+- Document exported APIs and enforce coverage in Rust, TypeScript and Python ([#668](https://github.com/moq-dev/web-transport/pull/668))
+- share WebTransport trait conformance across native backends ([#663](https://github.com/moq-dev/web-transport/pull/663))
+- [**breaking**] move all stream acceptors to kio 0.7 ([#664](https://github.com/moq-dev/web-transport/pull/664))
+- [**breaking**] trim public APIs and bound whole-stream reads ([#662](https://github.com/moq-dev/web-transport/pull/662))
+- Print each error once along source chains ([#659](https://github.com/moq-dev/web-transport/pull/659))
+- Negotiate the draft 15/16 WebTransport handshake ([#653](https://github.com/moq-dev/web-transport/pull/653))
+- audit test coverage ([#582](https://github.com/moq-dev/web-transport/pull/582))
+- audit the docs ([#581](https://github.com/moq-dev/web-transport/pull/581))
+- audit the code ([#579](https://github.com/moq-dev/web-transport/pull/579))
+
+### Changed
+
+- The handshake deadline and 10 MB receive window listed above do not apply to this
+  crate. Its README shows how to set both yourself.
+
+- Move stream acceptance to kio 0.7. No caller changes are required.
+
+- [**breaking**] Remove `UnexpectedEnd` arms on client, server, settings and connect
+  errors. Pass a byte limit to `generic::RecvStream::read_all` and handle
+  `generic::ReadAllError`.
+
+- Capsule error messages include the underlying cause.
+- [**breaking**] `SendStream::stopped()` now returns `StoppedError` on failure and
+  `RecvStream::received_reset()` returns `ResetError`. Match `SessionError(err)` for
+  session failures and `InvalidCode(raw)` for invalid peer codes. The receive
+  stream trait's `closed()` now reports peer resets as read errors.
+
+## [0.9.0](https://github.com/moq-dev/web-transport/compare/web-transport-iroh-v0.8.4...web-transport-iroh-v0.9.0) - 2026-11-23
+
+### Added
+
+- [**breaking**] preserve CONNECT response and rejection headers ([#499](https://github.com/moq-dev/web-transport/pull/499))
+
+### Fixed
+
+- *(node)* [**breaking**] reject session failures and unblock reader cancellation ([#486](https://github.com/moq-dev/web-transport/pull/486))
+
+### Other
+
+- Document package and backend selection ([#501](https://github.com/moq-dev/web-transport/pull/501))
+
+## [0.8.4](https://github.com/moq-dev/web-transport/compare/web-transport-iroh-v0.8.3...web-transport-iroh-v0.8.4) - 2026-10-20
+
+### Other
+
+- *(deps)* update kio requirement from 0.5.4 to 0.6.2 in the cargo group across 1 directory ([#415](https://github.com/moq-dev/web-transport/pull/415))
+
+## [0.8.3](https://github.com/moq-dev/web-transport/compare/web-transport-iroh-v0.8.2...web-transport-iroh-v0.8.3) - 2026-10-14
+
+### Fixed
+
+- *(iroh)* read a peer's close capsule out of its HTTP/3 DATA frames ([#419](https://github.com/moq-dev/web-transport/pull/419))
+
+## [0.8.2](https://github.com/moq-dev/web-transport/compare/web-transport-iroh-v0.8.1...web-transport-iroh-v0.8.2) - 2026-10-06
+
+### Fixed
+
+- report 0 max datagram size without datagram support in quinn, noq, and iroh ([#416](https://github.com/moq-dev/web-transport/pull/416))
+
+## [0.8.1](https://github.com/moq-dev/web-transport/compare/web-transport-iroh-v0.8.0...web-transport-iroh-v0.8.1) - 2026-10-02
+
+### Fixed
+
+- send raw QUIC stream codes as is in iroh and quinn ([#408](https://github.com/moq-dev/web-transport/pull/408))
+- report a stream reset before its header as a reset ([#405](https://github.com/moq-dev/web-transport/pull/405))
+
+## [0.7.0](https://github.com/moq-dev/web-transport/compare/web-transport-iroh-v0.6.0...web-transport-iroh-v0.7.0) - 2026-08-06
+
+### Fixed
+
+- [**breaking**] release accept and ez waker registrations when a caller gives up ([#353](https://github.com/moq-dev/web-transport/pull/353))
+
+### Other
+
+- collapse the four AcceptWaiters copies onto kio::Fan ([#359](https://github.com/moq-dev/web-transport/pull/359))
+- finish the ez waiter conversion, and build the poll bridge on kio::Park ([#358](https://github.com/moq-dev/web-transport/pull/358))
+- [**breaking**] drop the synthesized CONNECT request and response from raw QUIC sessions ([#326](https://github.com/moq-dev/web-transport/pull/326))
+- Fix write_chunk truncation and lost accept wakers in iroh and quiche ([#349](https://github.com/moq-dev/web-transport/pull/349))
+
 ## [0.5.1](https://github.com/moq-dev/web-transport/compare/web-transport-iroh-v0.5.0...web-transport-iroh-v0.5.1) - 2026-05-24
 
 ### Other

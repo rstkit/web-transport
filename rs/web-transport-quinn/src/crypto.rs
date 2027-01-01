@@ -1,65 +1,100 @@
-//! Simple crypto provider utilities for rustls.
+//! Provider-neutral Quinn TLS over rustls, with rind for Retry and endpoint keys.
 //!
-//! This module provides helper functions for working with rustls crypto providers,
-//! supporting both ring and aws-lc-rs backends.
+//! Use [`crate::crypto::QuicClientConfig`] and [`crate::crypto::QuicServerConfig`] in place of Quinn's
+//! `crypto::rustls` types, [`crate::crypto::endpoint_config`] with `quinn::Endpoint::new`, and
+//! [`crate::crypto::server_config`] in place of `quinn::ServerConfig::with_crypto`.
 
 use std::sync::Arc;
 
 use rustls::crypto::hash::{self, HashAlgorithm};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
+use thiserror::Error;
+
+mod session;
+pub use session::{HandshakeData, QuicClientConfig, QuicServerConfig};
+mod keys;
+pub use keys::{ResetKey, TokenKey};
 
 /// A shared reference to a crypto provider.
 pub type Provider = Arc<CryptoProvider>;
 
-/// Returns the default crypto provider.
-///
-/// This function checks for a process-wide default provider first,
-/// then falls back to feature-enabled providers (aws-lc-rs or ring).
-///
-/// # Panics
-///
-/// Panics if no provider is available. Either call `CryptoProvider::set_default()`
-/// or enable exactly one of the `ring` or `aws-lc-rs` features.
-pub fn default_provider() -> Provider {
-    // See <https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html#using-the-per-process-default-cryptoprovider>
-    if let Some(provider) = CryptoProvider::get_default().cloned() {
-        return provider;
-    }
+/// An error constructing QUIC cryptography.
+#[derive(Clone, Debug, Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// The system random source failed.
+    #[error("system random source failed")]
+    Random,
+    /// The provider lacks the QUIC AES-128-GCM-SHA256 initial suite.
+    #[error("provider has no QUIC AES-128-GCM-SHA256 initial cipher suite")]
+    NoInitialCipherSuite,
+    /// The TLS configuration is invalid for QUIC.
+    #[error("invalid QUIC TLS configuration")]
+    Tls(#[from] rustls::Error),
+}
 
-    #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
-    {
-        return Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    }
-    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-    {
-        return Arc::new(rustls::crypto::ring::default_provider());
-    }
-    #[allow(unreachable_code)]
-    {
-        panic!(
-        "CryptoProvider::set_default() must be called; or only enable one ring/aws-lc-rs feature."
-    );
-    }
+/// Returns the installed process provider, otherwise rind.
+pub fn default_provider() -> Provider {
+    CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rind_rustls::default_provider()))
+}
+
+/// Creates endpoint configuration with a fresh rind stateless-reset key.
+pub fn endpoint_config() -> Result<quinn::EndpointConfig, ConfigError> {
+    let mut secret = [0; 64];
+    rind::rand::fill(&mut secret).map_err(|_| ConfigError::Random)?;
+    Ok(quinn::EndpointConfig::new(Arc::new(ResetKey::new(&secret))))
+}
+
+/// Creates server configuration with a fresh rind handshake-token key.
+pub fn server_config(
+    crypto: Arc<dyn quinn::crypto::ServerConfig>,
+) -> Result<quinn::ServerConfig, ConfigError> {
+    let mut secret = [0; 64];
+    rind::rand::fill(&mut secret).map_err(|_| ConfigError::Random)?;
+    Ok(quinn::ServerConfig::new(
+        crypto,
+        Arc::new(TokenKey::new(&secret)),
+    ))
 }
 
 /// Computes the SHA-256 hash of a certificate using the provided crypto provider.
-///
-/// # Panics
-///
-/// Panics if the provider doesn't expose a SHA-256 hash algorithm.
-pub fn sha256(provider: &Provider, cert: &CertificateDer<'_>) -> hash::Output {
+pub fn sha256(
+    provider: &Provider,
+    cert: &CertificateDer<'_>,
+) -> Result<hash::Output, rustls::Error> {
     let hash_provider = provider.cipher_suites.iter().find_map(|suite| {
         let hash_provider = suite.tls13()?.common.hash_provider;
-        if hash_provider.algorithm() == HashAlgorithm::SHA256 {
-            Some(hash_provider)
-        } else {
-            None
-        }
+        (hash_provider.algorithm() == HashAlgorithm::SHA256).then_some(hash_provider)
     });
-    if let Some(hash_provider) = hash_provider {
-        return hash_provider.hash(cert);
-    }
+    Ok(hash_provider
+        .ok_or_else(|| rustls::Error::General("provider has no SHA-256 hash".into()))?
+        .hash(cert))
+}
 
-    panic!("No SHA-256 backend available. Ensure your provider exposes SHA-256 or enable the 'ring'/'aws-lc-rs' feature.");
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_provider_wins() {
+        // Isolate the process-wide provider from every other test in this binary.
+        const CHILD: &str = "WEB_TRANSPORT_QUINN_PROVIDER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "crypto::tests::installed_provider_wins"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .expect("only this test installs a provider");
+        let provider = CryptoProvider::get_default().unwrap().clone();
+        assert!(Arc::ptr_eq(&default_provider(), &provider));
+    }
 }

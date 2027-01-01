@@ -1,8 +1,8 @@
-use std::{fs, io, path, sync::Arc};
+use std::{path, sync::Arc};
 
 use anyhow::Context;
 use clap::Parser;
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{pem::PemObject, CertificateDer};
 use url::Url;
 
 #[derive(Parser, Debug)]
@@ -29,10 +29,8 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     // Read the PEM certificate chain
-    let chain = fs::File::open(args.tls_cert).context("failed to open cert file")?;
-    let mut chain = io::BufReader::new(chain);
-
-    let chain: Vec<CertificateDer> = rustls_pemfile::certs(&mut chain)
+    let chain: Vec<CertificateDer> = CertificateDer::pem_file_iter(args.tls_cert)
+        .context("failed to open cert file")?
         .collect::<Result<_, _>>()
         .context("failed to load certs")?;
 
@@ -53,11 +51,16 @@ async fn main() -> anyhow::Result<()> {
     let config: noq::crypto::rustls::QuicClientConfig = config.try_into()?;
     let config = noq::ClientConfig::new(Arc::new(config));
 
-    let client = noq::Endpoint::client("[::]:0".parse()?)?;
+    let client = noq::Endpoint::new(
+        web_transport_noq::crypto::endpoint_config()?,
+        None,
+        bind("[::]:0".parse()?)?,
+        Arc::new(noq::TokioRuntime),
+    )?;
     let client = web_transport_noq::Client::new(client, config);
 
     // Connect to the given URL.
-    tracing::info!(url = %args.url, "connecting");
+    tracing::info!(host = ?args.url.host_str(), path = args.url.path(), "connecting");
     let session = client.connect(args.url).await?;
 
     tracing::info!("connected");
@@ -80,4 +83,19 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(msg = %String::from_utf8_lossy(&msg), "recv");
 
     Ok(())
+}
+
+/// Binds a UDP socket that also accepts IPv4 when `addr` is IPv6, as Noq's
+/// `Endpoint::client` and `Endpoint::server` do.
+fn bind(addr: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
 }

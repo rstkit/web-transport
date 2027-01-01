@@ -1,9 +1,9 @@
-use std::{fs, io, path};
+use std::path;
 
 use anyhow::Context;
 
 use clap::Parser;
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use web_transport_noq::{proto::ConnectResponse, Session};
 
 #[derive(Parser, Debug)]
@@ -38,23 +38,15 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     // Read the PEM certificate chain
-    let chain = fs::File::open(args.tls_cert).context("failed to open cert file")?;
-    let mut chain = io::BufReader::new(chain);
-
-    let chain: Vec<CertificateDer> = rustls_pemfile::certs(&mut chain)
+    let chain: Vec<CertificateDer> = CertificateDer::pem_file_iter(args.tls_cert)
+        .context("failed to open cert file")?
         .collect::<Result<_, _>>()
         .context("failed to load certs")?;
 
     anyhow::ensure!(!chain.is_empty(), "could not find certificate");
 
     // Read the PEM private key
-    let keys = fs::File::open(args.tls_key).context("failed to open key file")?;
-
-    // Try to parse a PKCS#8 key
-    // -----BEGIN PRIVATE KEY-----
-    let key = rustls_pemfile::private_key(&mut io::BufReader::new(keys))
-        .context("failed to load private key")?
-        .context("missing private key")?;
+    let key = PrivateKeyDer::from_pem_file(args.tls_key).context("failed to load private key")?;
 
     let mut server = web_transport_noq::ServerBuilder::new()
         .with_addr(args.addr)
@@ -82,7 +74,8 @@ async fn run_conn(
     request: web_transport_noq::Request,
     protocol: Option<String>,
 ) -> anyhow::Result<()> {
-    tracing::info!(url = %request.url, "received WebTransport request");
+    // The Debug output redacts credentials, such as the query and header values.
+    tracing::info!(request = ?*request, "received WebTransport request");
 
     // Negotiate protocol if both client and server support it.
     let negotiated = protocol.filter(|p| request.protocols.contains(p));
@@ -91,7 +84,7 @@ async fn run_conn(
     }
 
     // Accept the session.
-    let mut response = ConnectResponse::OK;
+    let mut response = ConnectResponse::default();
     if let Some(protocol) = negotiated {
         response = response.with_protocol(protocol);
     }

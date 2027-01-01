@@ -1,0 +1,38 @@
+{
+	"name": "@moq/web-socket-stream",
+	"author": "Luke Curley <kixelated@gmail.com>",
+	"version": "0.1.1",
+	"description": "A WebSocketStream polyfill: a plain WebSocket wrapped as { readable, writable } streams with backpressure",
+	"type": "module",
+	"license": "(MIT OR Apache-2.0)",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/moq-dev/web-transport.git"
+	},
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"types": "./src/index.ts",
+	"files": [
+		"./src"
+	],
+	"scripts": {
+		"build": "rimraf dist && tsc && bun ../common/package.ts",
+		"check": "tsc --project tsconfig.tests.json --noEmit",
+		"test": "bun test src"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.5.0",
+		"@types/node": "^26.6.12",
+		"rimraf": "^6.1.5",
+		"typescript": "7.1.2"
+	},
+	"keywords": [
+		"websocketstream",
+		"websocket",
+		"polyfill",
+		"ponyfill",
+		"streams",
+		"backpressure"
+	]
+}

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use thiserror::Error;
 
@@ -7,45 +7,52 @@ use crate::{ConnectError, SettingsError};
 /// An error returned when connecting to a WebTransport endpoint.
 #[derive(Error, Debug, Clone)]
 pub enum ClientError {
-    #[error("unexpected end of stream")]
-    UnexpectedEnd,
+    /// Creating or binding a client endpoint failed.
+    #[error("failed to bind client endpoint")]
+    IoError(#[source] Arc<std::io::Error>),
 
-    #[error("connection error: {0}")]
+    /// Constructing QUIC cryptography failed.
+    #[error(transparent)]
+    Crypto(#[from] crate::crypto::ConfigError),
+
+    /// The underlying QUIC connection failed.
+    #[error("connection error")]
     Connection(#[from] quinn::ConnectionError),
 
-    #[error("failed to write: {0}")]
-    WriteError(#[from] quinn::WriteError),
-
-    #[error("failed to read: {0}")]
-    ReadError(#[from] quinn::ReadError),
-
-    #[error("failed to exchange h3 settings: {0}")]
+    /// The HTTP/3 SETTINGS exchange failed.
+    #[error("failed to exchange h3 settings")]
     SettingsError(#[from] SettingsError),
 
-    #[error("failed to exchange h3 connect: {0}")]
+    /// The WebTransport CONNECT exchange failed.
+    #[error("failed to exchange h3 connect")]
     HttpError(#[from] ConnectError),
 
-    #[error("quic error: {0}")]
+    /// Quinn could not start the outgoing connection.
+    #[error("quic error")]
     QuinnError(#[from] quinn::ConnectError),
 
+    /// The server name is not a valid DNS name.
     #[error("invalid DNS name: {0}")]
     InvalidDnsName(String),
 
-    #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
-    #[error("rustls error: {0}")]
+    /// TLS configuration failed.
+    #[error("rustls error")]
     Rustls(#[from] rustls::Error),
 }
 
-/// An errors returned by [`crate::Session`], split based on if they are underlying QUIC errors or WebTransport errors.
+/// A QUIC or WebTransport error returned by [`crate::Session`].
 #[derive(Clone, Error, Debug)]
 pub enum SessionError {
-    #[error("connection error: {0}")]
-    ConnectionError(quinn::ConnectionError),
+    /// The underlying QUIC connection failed.
+    #[error("connection error")]
+    ConnectionError(#[source] quinn::ConnectionError),
 
-    #[error("webtransport error: {0}")]
+    /// The WebTransport session closed or its framing failed.
+    #[error("webtransport error")]
     WebTransportError(#[from] WebTransportError),
 
-    #[error("send datagram error: {0}")]
+    /// QUIC could not queue the outgoing datagram.
+    #[error("send datagram error")]
     SendDatagramError(#[from] quinn::SendDatagramError),
 }
 
@@ -67,34 +74,176 @@ impl From<quinn::ConnectionError> for SessionError {
     }
 }
 
-/// An error that can occur when reading/writing the WebTransport stream header.
+/// The session's first close reason and its application-code space.
+#[derive(Debug)]
+pub(crate) struct CloseReason {
+    // The raw QUIC connection, whose application codes bypass the HTTP/3 mapping.
+    raw: Option<quinn::Connection>,
+    reason: OnceLock<SessionError>,
+}
+
+impl CloseReason {
+    pub(crate) fn http3() -> Self {
+        Self {
+            raw: None,
+            reason: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn raw(conn: quinn::Connection) -> Self {
+        Self {
+            raw: Some(conn),
+            reason: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<&SessionError> {
+        self.reason.get()
+    }
+
+    pub(crate) fn set(&self, err: SessionError) -> Result<(), SessionError> {
+        self.reason.set(err)
+    }
+
+    pub(crate) fn map(&self, err: impl Into<SessionError>) -> SessionError {
+        let err = err.into();
+        if !matches!(
+            &err,
+            SessionError::ConnectionError(_)
+                | SessionError::WebTransportError(WebTransportError::Closed(..))
+                | SessionError::SendDatagramError(quinn::SendDatagramError::ConnectionLost(_))
+        ) {
+            return err;
+        }
+        if let Some(reason) = self.get() {
+            return reason.clone();
+        }
+
+        // `err` was already decoded as HTTP/3, so a raw session decodes the connection's own reason.
+        // Raw sessions have no capsule task, so the peer close is latched here.
+        let Some(quinn::ConnectionError::ApplicationClosed(close)) =
+            self.raw.as_ref().and_then(|conn| conn.close_reason())
+        else {
+            return err;
+        };
+        self.reason
+            .get_or_init(|| match u32::try_from(close.error_code.into_inner()) {
+                Ok(code) => WebTransportError::Closed(
+                    code,
+                    String::from_utf8_lossy(&close.reason).into_owned(),
+                )
+                .into(),
+                Err(_) => {
+                    SessionError::ConnectionError(quinn::ConnectionError::ApplicationClosed(close))
+                }
+            })
+            .clone()
+    }
+}
+
+/// The QUIC code to reset or stop a stream with. Raw QUIC sends the code as is, while
+/// HTTP/3 maps it into its own code space.
+pub(crate) fn encode_stream_code(code: u32, raw: bool) -> quinn::VarInt {
+    if raw {
+        return code.into();
+    }
+    quinn::VarInt::try_from(web_transport_proto::error_to_http3(code)).unwrap()
+}
+
+/// Decode the peer's QUIC code for a stream reset or stop, or None if it is not one.
+pub(crate) fn decode_stream_code(code: quinn::VarInt, raw: bool) -> Option<u32> {
+    let code = code.into_inner();
+    // An older raw peer maps its codes into the HTTP/3 range too. No u32 reaches that
+    // range, so the mapped form cannot be mistaken for a raw code.
+    match web_transport_proto::error_from_http3(code) {
+        Some(code) => Some(code),
+        None if raw => u32::try_from(code).ok(),
+        None => None,
+    }
+}
+
+/// An error in a WebTransport stream header or session capsule.
 #[derive(Clone, Error, Debug)]
 pub enum WebTransportError {
+    /// The session closed with an application code and reason.
     #[error("closed: code={0} reason={1}")]
     Closed(u32, String),
 
+    /// The stream refers to an unknown WebTransport session.
     #[error("unknown session")]
     UnknownSession,
 
-    #[error("read error: {0}")]
+    /// Reading from the underlying stream failed.
+    #[error("read error")]
     ReadError(#[from] quinn::ReadExactError),
 
-    #[error("write error: {0}")]
+    /// Writing to the underlying stream failed.
+    #[error("write error")]
     WriteError(#[from] quinn::WriteError),
+
+    /// The session's HTTP/3 capsule stream was malformed or interrupted, with a diagnostic message.
+    #[error("capsule error: {0}")]
+    CapsuleError(String),
+}
+
+/// An error waiting for [`crate::SendStream::stopped`].
+#[derive(Clone, Error, Debug)]
+pub enum StoppedError {
+    /// The session ended while waiting for the stream.
+    #[error("session error")]
+    SessionError(#[from] SessionError),
+
+    /// The peer's STOP_SENDING code cannot represent an application error.
+    #[error("invalid STOP_SENDING: {0}")]
+    InvalidCode(quinn::VarInt),
+}
+
+impl From<StoppedError> for WriteError {
+    fn from(err: StoppedError) -> Self {
+        match err {
+            StoppedError::SessionError(err) => Self::SessionError(err),
+            StoppedError::InvalidCode(code) => Self::InvalidStopped(code),
+        }
+    }
+}
+
+/// An error waiting for [`crate::RecvStream::received_reset`].
+#[derive(Clone, Error, Debug)]
+pub enum ResetError {
+    /// The session ended while waiting for the stream.
+    #[error("session error")]
+    SessionError(#[from] SessionError),
+
+    /// The peer's RESET_STREAM code cannot represent an application error.
+    #[error("invalid RESET_STREAM: {0}")]
+    InvalidCode(quinn::VarInt),
+}
+
+impl From<ResetError> for ReadError {
+    fn from(err: ResetError) -> Self {
+        match err {
+            ResetError::SessionError(err) => Self::SessionError(err),
+            ResetError::InvalidCode(code) => Self::InvalidReset(code),
+        }
+    }
 }
 
 /// An error when writing to [`crate::SendStream`]. Similar to [`quinn::WriteError`].
 #[derive(Clone, Error, Debug)]
 pub enum WriteError {
+    /// The peer asked us to stop sending with the given application code.
     #[error("STOP_SENDING: {0}")]
     Stopped(u32),
 
+    /// The STOP_SENDING code is outside the WebTransport range.
     #[error("invalid STOP_SENDING: {0}")]
     InvalidStopped(quinn::VarInt),
 
-    #[error("session error: {0}")]
+    /// The session ended during the stream operation.
+    #[error("session error")]
     SessionError(#[from] SessionError),
 
+    /// This stream direction is already closed.
     #[error("stream closed")]
     ClosedStream,
 }
@@ -118,18 +267,23 @@ impl From<quinn::WriteError> for WriteError {
 /// An error when reading from [`crate::RecvStream`]. Similar to [`quinn::ReadError`].
 #[derive(Clone, Error, Debug)]
 pub enum ReadError {
-    #[error("session error: {0}")]
+    /// The session ended during the stream operation.
+    #[error("session error")]
     SessionError(#[from] SessionError),
 
+    /// The peer reset this stream with the given application code.
     #[error("RESET_STREAM: {0}")]
     Reset(u32),
 
+    /// The RESET_STREAM code is outside the WebTransport range.
     #[error("invalid RESET_STREAM: {0}")]
     InvalidReset(quinn::VarInt),
 
+    /// This stream direction is already closed.
     #[error("stream already closed")]
     ClosedStream,
 
+    /// An ordered read followed an unordered read on the same stream.
     #[error("ordered read on unordered stream")]
     IllegalOrderedRead,
 }
@@ -154,10 +308,12 @@ impl From<quinn::ReadError> for ReadError {
 /// An error returned by [`crate::RecvStream::read_exact`]. Similar to [`quinn::ReadExactError`].
 #[derive(Clone, Error, Debug)]
 pub enum ReadExactError {
+    /// The stream ended after this many bytes of the requested read.
     #[error("finished early")]
     FinishedEarly(usize),
 
-    #[error("read error: {0}")]
+    /// Reading from the underlying stream failed.
+    #[error("read error")]
     ReadError(#[from] ReadError),
 }
 
@@ -173,10 +329,12 @@ impl From<quinn::ReadExactError> for ReadExactError {
 /// An error returned by [`crate::RecvStream::read_to_end`]. Similar to [`quinn::ReadToEndError`].
 #[derive(Clone, Error, Debug)]
 pub enum ReadToEndError {
+    /// The remaining stream data exceeded the requested byte limit.
     #[error("too long")]
     TooLong,
 
-    #[error("read error: {0}")]
+    /// Reading from the underlying stream failed.
+    #[error("read error")]
     ReadError(#[from] ReadError),
 }
 
@@ -203,57 +361,30 @@ impl From<quinn::ClosedStream> for ClosedStream {
 /// An error returned when receiving a new WebTransport session.
 #[derive(Error, Debug, Clone)]
 pub enum ServerError {
-    #[error("unexpected end of stream")]
-    UnexpectedEnd,
+    /// Constructing QUIC cryptography failed.
+    #[error(transparent)]
+    Crypto(#[from] crate::crypto::ConfigError),
 
+    /// The underlying QUIC connection failed.
     #[error("connection error")]
     Connection(#[from] quinn::ConnectionError),
 
-    #[error("failed to write")]
-    WriteError(#[from] quinn::WriteError),
-
-    #[error("failed to read")]
-    ReadError(#[from] quinn::ReadError),
-
+    /// The HTTP/3 SETTINGS exchange failed.
     #[error("failed to exchange h3 settings")]
     SettingsError(#[from] SettingsError),
 
+    /// The WebTransport CONNECT exchange failed.
     #[error("failed to exchange h3 connect")]
     ConnectError(#[from] ConnectError),
 
-    #[error("io error: {0}")]
-    IoError(Arc<std::io::Error>),
+    /// An I/O operation on the endpoint failed.
+    #[error("io error")]
+    IoError(#[source] Arc<std::io::Error>),
 
-    #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
-    #[error("rustls error: {0}")]
+    /// TLS configuration failed.
+    #[error("rustls error")]
     Rustls(#[from] rustls::Error),
 }
-
-// #[derive(Clone, Error, Debug)]
-// pub enum SendDatagramError {
-//     #[error("Unsupported peer")]
-//     UnsupportedPeer,
-
-//     #[error("Datagram support Disabled by peer")]
-//     DatagramSupportDisabled,
-
-//     #[error("Datagram Too large")]
-//     TooLarge,
-
-//     #[error("Session errorr: {0}")]
-//     SessionError(#[from] SessionError),
-// }
-
-// impl From<quinn::SendDatagramError> for SendDatagramError {
-//     fn from(value: quinn::SendDatagramError) -> Self {
-//          match value {
-//              quinn::SendDatagramError::UnsupportedByPeer => SendDatagramError::UnsupportedPeer,
-//              quinn::SendDatagramError::Disabled => SendDatagramError::DatagramSupportDisabled,
-//              quinn::SendDatagramError::TooLarge => SendDatagramError::TooLarge,
-//              quinn::SendDatagramError::ConnectionLost(e) => SendDatagramError::SessionError(e.into()),
-//          }
-//     }
-// }
 
 impl web_transport_trait::Error for SessionError {
     fn session_error(&self) -> Option<(u32, String)> {
@@ -296,5 +427,30 @@ impl web_transport_trait::Error for ReadError {
             ReadError::Reset(code) => Some(*code),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use web_transport_trait::Error as _;
+
+    fn peer_close(code: u64) -> SessionError {
+        quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: quinn::VarInt::from_u64(code).unwrap(),
+            reason: b"peer closed".as_slice().into(),
+        })
+        .into()
+    }
+
+    #[test]
+    fn http3_close_keeps_its_code_space() {
+        let h3 = CloseReason::http3();
+        assert_eq!(h3.map(peer_close(4075)).session_error(), None);
+        assert_eq!(
+            h3.map(peer_close(web_transport_proto::error_to_http3(4075)))
+                .session_error(),
+            Some((4075, "peer closed".into()))
+        );
     }
 }

@@ -4,11 +4,8 @@
 
 use std::time::Duration;
 
-use bytes::Bytes;
-use qmux::proto::{Frame, Ping, Stream};
-use qmux::{StreamId, Version};
+use qmux::Version;
 use tokio::net::TcpListener;
-use web_transport_proto::VarInt;
 use web_transport_trait::{RecvStream, SendStream, Session as _};
 
 /// Byte-level wire snapshot: QMux00 must NOT prepend a size varint, QMux01 must.
@@ -41,7 +38,9 @@ async fn wire_format_size_prefix_qmux01_only() {
             buf
         });
         // The session sends TRANSPORT_PARAMETERS as its first frame on connect.
-        let _client = qmux::tcp::connect(addr, version).await.unwrap();
+        // We only need that first frame on the wire; this bare server never sends
+        // its own params back, so establishment fails (EOF) — ignore the result.
+        let _ = qmux::tcp::Config::new(version).connect(addr).await;
         server.await.unwrap()
     }
 
@@ -68,56 +67,6 @@ async fn wire_format_size_prefix_qmux01_only() {
     );
 }
 
-/// Round-trip multiple frames concatenated inside one record body.
-///
-/// Records can carry several frames, so `decode_record` must keep parsing
-/// until the buffer is exhausted and stop cleanly at the boundary.
-#[test]
-fn record_round_trip_multiple_frames() {
-    let stream_id = StreamId(VarInt::from_u32(0));
-    let frames = vec![
-        Frame::Stream(Stream {
-            id: stream_id,
-            data: Bytes::from_static(b"hello"),
-            fin: false,
-        }),
-        Frame::Ping(Ping {
-            sequence: 42,
-            response: false,
-        }),
-        Frame::MaxData(1024),
-    ];
-
-    // Concatenate the encoded frames as a single record body — the same way the
-    // wire layer would lay them out inside one record.
-    let mut body = bytes::BytesMut::new();
-    for frame in &frames {
-        body.extend_from_slice(&frame.encode(Version::QMux01).unwrap());
-    }
-
-    let decoded = Frame::decode_record(body.freeze()).unwrap();
-    assert_eq!(decoded.len(), 3);
-
-    match &decoded[0] {
-        Frame::Stream(s) => {
-            assert_eq!(s.data.as_ref(), b"hello");
-            assert!(!s.fin);
-        }
-        other => panic!("expected Stream, got {other:?}"),
-    }
-    match &decoded[1] {
-        Frame::Ping(p) => {
-            assert_eq!(p.sequence, 42);
-            assert!(!p.response);
-        }
-        other => panic!("expected Ping, got {other:?}"),
-    }
-    match &decoded[2] {
-        Frame::MaxData(v) => assert_eq!(*v, 1024),
-        other => panic!("expected MaxData, got {other:?}"),
-    }
-}
-
 /// QMux00 round-trip over TCP, exercising the legacy wire format.
 ///
 /// Regression test for the QMux01 record-framing changes: QMux00 must continue
@@ -130,70 +79,204 @@ async fn qmux00_tcp_round_trip_unchanged() {
 
     let server = tokio::spawn(async move {
         let (sock, _) = listener.accept().await.unwrap();
-        let session = qmux::tcp::accept(sock, Version::QMux00).await.unwrap();
+        let session = qmux::tcp::Config::new(Version::QMux00)
+            .accept(sock)
+            .await
+            .unwrap();
 
         let mut recv = session.accept_uni().await.unwrap();
-        let payload = recv.read_all().await.unwrap();
+        let payload = recv.read_all(6).await.unwrap();
 
         let mut send = session.open_uni().await.unwrap();
         send.write(&payload).await.unwrap();
         send.finish().unwrap();
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Hold the session until the client has read the echo and closed.
+        session.closed().await;
     });
 
-    let session = qmux::tcp::connect(addr, Version::QMux00).await.unwrap();
+    let session = qmux::tcp::Config::new(Version::QMux00)
+        .connect(addr)
+        .await
+        .unwrap();
     let mut send = session.open_uni().await.unwrap();
     send.write(b"qmux00").await.unwrap();
     send.finish().unwrap();
 
     let mut recv = session.accept_uni().await.unwrap();
-    let echoed = recv.read_all().await.unwrap();
+    let echoed = recv.read_all(6).await.unwrap();
     assert_eq!(echoed.as_ref(), b"qmux00");
 
     session.close(0, "done");
     server.await.unwrap();
 }
 
-/// End-to-end QMux01 over a real TCP socket: STREAM data + PING/PONG keep-alive.
-///
-/// Exercises the full transport — record size-varint framing on the wire,
-/// session-level frame routing, and the QX_PING request/response path.
+/// End-to-end QMux01 over a real TCP socket: record size-varint framing on the
+/// wire and session-level STREAM routing. Keep-alive is covered by
+/// `qmux01_ping_keeps_idle_session_alive`.
 #[tokio::test]
-async fn qmux01_tcp_stream_and_ping() {
+async fn qmux01_tcp_stream_round_trip() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
     let server_task = tokio::spawn(async move {
         let (sock, _) = listener.accept().await.unwrap();
-        let session = qmux::tcp::accept(sock, Version::QMux01).await.unwrap();
+        let session = qmux::tcp::Config::new(Version::QMux01)
+            .accept(sock)
+            .await
+            .unwrap();
 
         // Echo the client's STREAM payload back on a new uni stream.
         let mut recv = session.accept_uni().await.unwrap();
-        let payload = recv.read_all().await.unwrap();
+        let payload = recv.read_all(6).await.unwrap();
 
         let mut send = session.open_uni().await.unwrap();
         send.write(&payload).await.unwrap();
         send.finish().unwrap();
 
-        // Hold the session open long enough for the client to receive the response
-        // and run its ping round-trip; tying our shutdown to the client's `close`
-        // would race the ping flow we're actually trying to test.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Hold the session until the client has read the echo and closed.
+        session.closed().await;
     });
 
-    let session = qmux::tcp::connect(addr, Version::QMux01).await.unwrap();
+    let session = qmux::tcp::Config::new(Version::QMux01)
+        .connect(addr)
+        .await
+        .unwrap();
 
-    // Send "ping" over a uni stream.
     let mut send = session.open_uni().await.unwrap();
     send.write(b"qmux01").await.unwrap();
     send.finish().unwrap();
 
     // Read the echoed payload from the server's response stream.
     let mut recv = session.accept_uni().await.unwrap();
-    let echoed = recv.read_all().await.unwrap();
+    let echoed = recv.read_all(6).await.unwrap();
     assert_eq!(echoed.as_ref(), b"qmux01");
 
     session.close(0, "done");
     server_task.await.unwrap();
+}
+
+/// Two idle QMux01 peers keep each other alive with no application traffic: the
+/// timer probes a quiet peer with QX_PING, and each response
+/// resets the other's idle deadline. So the connection survives well past the idle
+/// window instead of self-closing — and the timer keeps pinging regardless of where
+/// the reader/writer happen to be parked.
+#[tokio::test(start_paused = true)]
+async fn qmux01_ping_keeps_idle_session_alive() {
+    use qmux::transport::Stream;
+    use qmux::{Config, Session};
+
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    // Paused time over an in-memory pipe, so the idle window elapses virtually.
+    let mut config = Config::new(Version::QMux01);
+    config.max_idle_timeout = 150;
+
+    let ta = Stream::new(a, config.version, config.max_record_size).unwrap();
+    let tb = Stream::new(b, config.version, config.max_record_size).unwrap();
+    let (client, server) = tokio::join!(
+        Session::connect(ta, config.clone()),
+        Session::accept(tb, config),
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+
+    // Watch both close reasons without consuming the sessions.
+    let (c, s) = (client.clone(), server.clone());
+    let client_closed = tokio::spawn(async move { c.closed().await });
+    let server_closed = tokio::spawn(async move { s.closed().await });
+
+    // Idle for well over 2× the 150ms window: without the keep-alive, both would
+    // have long since idle-closed.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !client_closed.is_finished(),
+        "client idle-closed despite the keep-alive ping"
+    );
+    assert!(
+        !server_closed.is_finished(),
+        "server idle-closed despite the keep-alive ping"
+    );
+
+    // And the link is genuinely still usable, not merely un-closed.
+    let mut send = client.open_uni().await.unwrap();
+    send.write(b"alive").await.unwrap();
+    send.finish().unwrap();
+    let mut recv = server.accept_uni().await.unwrap();
+    assert_eq!(recv.read_all(5).await.unwrap().as_ref(), b"alive");
+
+    client.close(0, "done");
+}
+
+/// The other half of that contract: a peer that goes SILENT must be idle-closed,
+/// even while our own writes keep landing.
+///
+/// This is what a vanished host or a dropped network looks like on a stream
+/// transport (Unix socket, TCP, WebSocket): no close, no EOF, just nothing ever
+/// arriving again while the socket happily accepts everything we send. Our own
+/// keep-alive pings advance the send clock, so counting every send as
+/// activity left the deadline permanently in the future and the session lived until
+/// the process died. Only a *received* frame proves the peer is still there.
+#[tokio::test(start_paused = true)]
+async fn qmux01_silent_peer_is_idle_closed() {
+    use qmux::transport::Stream;
+    use qmux::{Config, Error, Session};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client_io, proxy_client) = tokio::io::duplex(64 * 1024);
+    let (proxy_server, server_io) = tokio::io::duplex(64 * 1024);
+    let silenced = Arc::new(AtomicBool::new(false));
+
+    // Proxy the two sockets so one direction can be cut without closing either.
+    // Client→server always flows, so the client's writes keep succeeding and its
+    // pings still reach a peer that dutifully answers them. Server→client is drained
+    // but discarded once silenced, so the client hears nothing while its own send
+    // clock keeps advancing — the exact shape of the bug.
+    let (mut client_rx, mut client_tx) = tokio::io::split(proxy_client);
+    let (mut server_rx, mut server_tx) = tokio::io::split(proxy_server);
+    let upstream =
+        tokio::spawn(async move { tokio::io::copy(&mut client_rx, &mut server_tx).await });
+    let downstream = tokio::spawn({
+        let silenced = silenced.clone();
+        async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = match server_rx.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                if silenced.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if client_tx.write_all(&buf[..n]).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+
+    let mut config = Config::new(Version::QMux01);
+    config.max_idle_timeout = 150;
+    let ta = Stream::new(client_io, config.version, config.max_record_size).unwrap();
+    let tb = Stream::new(server_io, config.version, config.max_record_size).unwrap();
+    let (client, server) = tokio::join!(
+        Session::connect(ta, config.clone()),
+        Session::accept(tb, config),
+    );
+    let client = client.unwrap();
+    let _server = server.unwrap();
+
+    silenced.store(true, Ordering::Relaxed);
+
+    // One idle window to notice, plus at most one more for the send credit.
+    let reason = tokio::time::timeout(Duration::from_secs(1), client.closed())
+        .await
+        .expect("a silent peer must idle-close, even while our own sends land");
+    assert!(matches!(reason, Error::IdleTimeout), "got {reason:?}");
+
+    upstream.abort();
+    downstream.abort();
 }

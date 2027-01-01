@@ -23,13 +23,22 @@
 //! If you want to support HTTP/3 on the same host/port, you should use another crate (ex. `h3-webtransport`).
 //! If you want to support multiple WebTransport sessions over the same QUIC connection... you should just dial a new QUIC connection instead.
 
+#![warn(missing_docs)]
+
 // External
+// Public only so web-transport-ffi shares the JNI lookup; not a supported API.
+#[cfg(target_os = "android")]
+#[doc(hidden)]
+pub mod android;
 mod client;
 mod error;
+mod handshakes;
+mod op;
 mod recv;
 mod send;
 mod server;
 mod session;
+mod waiters;
 
 pub use client::*;
 pub use error::*;
@@ -65,3 +74,8 @@ pub use web_transport_trait as generic;
 
 /// Re-export the WebTransport protocol implementation.
 pub use web_transport_proto as proto;
+
+// Compile the README examples as doctests so they track the API.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
